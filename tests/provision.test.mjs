@@ -25,6 +25,9 @@ test("mergeSpfValue merges idempotently without duplicating mechanisms", () => {
 
   const merged = mergeSpfValue("v=spf1 include:amazonses.com -all", "include:_spf.mx.cloudflare.net");
   assert.deepEqual(merged, { value: "v=spf1 include:amazonses.com include:_spf.mx.cloudflare.net -all", changed: true });
+
+  const redir = mergeSpfValue("v=spf1 redirect=_spf.example.com", "include:_spf.mx.cloudflare.net");
+  assert.deepEqual(redir, { value: "v=spf1 redirect=_spf.example.com", changed: false, conflict: "spf_redirect" });
 });
 
 test("provisionDomain automates MX/SPF, Catch-all, Resend DKIM/SPF/DMARC, verify, and Custom Domain", async () => {

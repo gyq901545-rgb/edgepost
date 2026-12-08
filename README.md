@@ -88,9 +88,12 @@ prompt-injection sanitizing, and a bundled MCP server.
 
 ## 🚀 Quick start (≈ 2 minutes, zero dashboard clicking)
 
+> **Requirements**: Node.js `>= 22.12` (for built-in `node:sqlite` tests & `wrangler@4`) and a domain on Cloudflare DNS.
+
 ```bash
 git clone https://github.com/gyq901545-rgb/edgepost.git && cd edgepost
-npm install
+npm ci
+npm run doctor -- --domain example.com --custom-domain mail.example.com   # zero-write preflight check
 npm run init         # interactive: D1 (+R2), wrangler.toml, secrets, deploy + optional Cloudflare API auto-setup
 ```
 

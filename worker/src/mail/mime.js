@@ -505,16 +505,38 @@ export function extractFromMime(raw, state = { totalStoredBytes: 0, count: 0 }) 
 
 export function extractOtp(subject, text) {
   const combined = `${subject || ""}\n${text || ""}`;
+  const cleaned = combined.replace(/https?:\/\/\S+/g, " ");
+  // 1. Hyphenated 3+3 numeric OTP near verification wording (e.g. 123-456 -> 123456)
+  const hyphenPatterns = [
+    /(?:验证码|校验码|动态码|确认码|安全码|一次性密码|登录码)[^\dA-Za-z]{0,16}([0-9]{3}-[0-9]{3})(?![\d-])/i,
+    /(?:verification\s+code|security\s+code|login\s+code|sign[- ]?in\s+code|confirmation\s+code|one[- ]time\s+(?:code|passcode|password)|passcode|otp|pin|code)[\s:：#is为是-]{1,20}([0-9]{3}-[0-9]{3})(?![\d-])/i,
+    /(?<![\d-])([0-9]{3}-[0-9]{3})(?![\d-])(?=[^\n]{0,30}(?:code|otp|verify|verification|验证|有效|分钟|minutes))/i,
+  ];
+  for (const re of hyphenPatterns) {
+    const m = cleaned.match(re);
+    if (m && m[1]) return m[1].replace(/-/g, "");
+  }
+  // 2. Pure numeric 4-8 digit OTP near verification wording
   const kwPatterns = [
-    /(?:验证码|校验码|动态码|确认码|安全码|一次性密码|登录码)[^\dA-Za-z]{0,16}([0-9]{4,8})/i,
-    /(?:verification\s+code|security\s+code|login\s+code|one[- ]time\s+(?:code|passcode|password)|passcode|otp|pin|code)[\s:：#is为是-]{1,20}([0-9]{4,8})\b/i,
+    /(?:验证码|校验码|动态码|确认码|安全码|一次性密码|登录码)[^\dA-Za-z]{0,16}([0-9]{4,8})(?![\d-])/i,
+    /(?:verification\s+code|security\s+code|login\s+code|sign[- ]?in\s+code|confirmation\s+code|one[- ]time\s+(?:code|passcode|password)|passcode|otp|pin|code)[\s:：#is为是-]{1,20}([0-9]{4,8})(?![\d-])\b/i,
     /\b([0-9]{6})\b(?=[^\n]{0,30}(?:code|otp|verify|verification|验证|有效|分钟|minutes))/i,
   ];
   for (const re of kwPatterns) {
-    const m = combined.match(re);
+    const m = cleaned.match(re);
     if (m && m[1]) return m[1];
   }
-  const cleaned = combined.replace(/https?:\/\/\S+/g, " ");
+  // 3. Uppercase 6-8 char mixed alphanumeric OTP (must contain both A-Z and 0-9) near verification wording
+  const alnumPatterns = [
+    /(?:验证码|校验码|动态码|确认码|安全码|一次性密码|登录码)[^\dA-Za-z]{0,16}((?=[A-Z0-9]*[A-Z])(?=[A-Z0-9]*\d)[A-Z0-9]{6,8})\b/,
+    /(?:[Vv]erification\s+[Cc]ode|[Ss]ecurity\s+[Cc]ode|[Ll]ogin\s+[Cc]ode|[Ss]ign[- ]?[Ii]n\s+[Cc]ode|[Cc]onfirmation\s+[Cc]ode|[Oo]ne[- ][Tt]ime\s+(?:[Cc]ode|[Pp]asscode|[Pp]assword)|[Pp]asscode|OTP|otp|PIN|pin|[Cc]ode)[\s:：#is为是-]{1,20}((?=[A-Z0-9]*[A-Z])(?=[A-Z0-9]*\d)[A-Z0-9]{6,8})\b/,
+    /\b((?=[A-Z0-9]*[A-Z])(?=[A-Z0-9]*\d)[A-Z0-9]{6,8})\b(?=[^\n]{0,30}(?:code|otp|verify|verification|验证|有效|分钟|minutes))/i,
+  ];
+  for (const re of alnumPatterns) {
+    const m = cleaned.match(re);
+    if (m && m[1]) return m[1];
+  }
+  // 4. Fallback standalone 6-digit code
   const m6 = cleaned.match(/(?<![\d-])([0-9]{6})(?![\d-])/);
   if (m6 && m6[1]) return m6[1];
   return "";

@@ -13,7 +13,8 @@ export RESEND_API_KEY="re_..."
 export CLOUDFLARE_API_TOKEN="..."              # temporary token with permissions below
 export CUSTOM_DOMAIN="webmail.example.com"     # optional Workers Custom Domain
 
-npm install
+npm ci                                         # requires Node.js >= 22.12
+npm run doctor -- --domain "$MAIL_DOMAIN" --custom-domain "$CUSTOM_DOMAIN" --json
 npm run init -- --yes --json
 ```
 
@@ -40,7 +41,8 @@ Safety guard: `scripts/provision.mjs` refuses to overwrite an active Email Routi
 ## 3. Verification Commands
 
 ```bash
+npm run doctor      # zero-write preflight check (Node >= 22.12, CF token scopes, Email Routing, Resend quota)
 npm run check       # Node syntax check across all Worker + script files
 npm run typecheck   # tsc --noEmit (JSDoc static type checking)
-npm test            # build + full unit/SQLite/R2/provision test suite
+npm test            # build + full unit/SQLite/R2/provision/doctor test suite
 ```

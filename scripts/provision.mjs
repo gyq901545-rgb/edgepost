@@ -57,9 +57,10 @@ export function unquoteTxt(s) {
 
 /**
  * Idempotently merge an SPF mechanism (e.g. `include:_spf.mx.cloudflare.net`) into an existing SPF record.
+ * Per RFC 7208 §6.1, refuses to append `~all` onto records using `redirect=` so existing delegation is not broken.
  * @param {string | null | undefined} existingRaw
  * @param {string} mechanism
- * @returns {{ value: string, changed: boolean }}
+ * @returns {{ value: string, changed: boolean, conflict?: "spf_redirect" }}
  */
 export function mergeSpfValue(existingRaw, mechanism) {
   const mech = String(mechanism || "").trim();
@@ -70,6 +71,9 @@ export function mergeSpfValue(existingRaw, mechanism) {
   const tokens = cur.split(/\s+/).filter(Boolean);
   if (tokens.some((t) => t.toLowerCase() === mech.toLowerCase())) {
     return { value: cur, changed: false };
+  }
+  if (tokens.some((t) => /^redirect=/i.test(t))) {
+    return { value: cur, changed: false, conflict: "spf_redirect" };
   }
   const allIdx = tokens.findIndex((t) => /^[~?\-+]?all$/i.test(t));
   if (allIdx >= 0) {
@@ -124,6 +128,16 @@ export async function upsertDnsRecord(cfReq, zoneId, existingRecords, desired, {
     const existingSpf = sameTypeName.find((r) => /^v=spf1\b/i.test(unquoteTxt(r.content)));
     if (existingSpf) {
       const merged = mergeSpfValue(existingSpf.content, content);
+      if (merged.conflict === "spf_redirect") {
+        return {
+          action: "skip_conflict",
+          reason: "existing SPF uses redirect= (RFC 7208 forbids combining redirect= with ~all); merge manually",
+          type,
+          name,
+          content: merged.value,
+          id: existingSpf.id,
+        };
+      }
       if (!merged.changed) {
         return { action: "skip", reason: "spf already includes mechanism", type, name, content: merged.value };
       }
@@ -328,6 +342,9 @@ export async function provisionDomain(opts) {
     { dryRun }
   );
   steps.push({ step: "email_routing_spf", ...spfInbound });
+  if (spfInbound.action === "skip_conflict") {
+    warnings.push(`SPF record on "${cleanDomain}" uses redirect= ("${spfInbound.content}"). Skipped automatic rewrite to avoid violating RFC 7208 — merge "include:_spf.mx.cloudflare.net" manually.`);
+  }
 
   // 4. Bind Email Routing Catch-all -> Worker (with guard against hijacking a different live Worker)
   const caGet = await cfReq(`/zones/${zone.id}/email/routing/rules/catch_all`, {}, true);
@@ -421,6 +438,9 @@ export async function provisionDomain(opts) {
       }
       const r = await upsertDnsRecord(cfReq, zone.id, existingDns, desired, { dryRun });
       steps.push({ step: `resend_dns_${String(rec.record || recType).toLowerCase()}`, ...r });
+      if (r.action === "skip_conflict") {
+        warnings.push(`SPF record on "${fqdn}" uses redirect= ("${r.content}"). Skipped automatic rewrite to avoid violating RFC 7208 — merge manually.`);
+      }
     }
 
     // Ensure DMARC exists without downgrading stricter existing policy (e.g. p=reject)

@@ -104,6 +104,15 @@ test("quoted-printable body decodes to utf-8 text", () => {
 test("extractOtp prefers a 6-digit code near verification wording", () => {
   assert.equal(extractOtp("Your code is 482913", "Your code is 482913"), "482913");
   assert.equal(extractOtp("Order #2024 shipped", "Order #2024 shipped"), "");
+  assert.equal(extractOtp("2026 年度账单 订单号 20261209", "订单号 20261209 已发货"), "");
+});
+
+test("extractOtp supports hyphenated (123-456) and uppercase alphanumeric (A7K9P2) codes", () => {
+  assert.equal(extractOtp("Your sign-in code", "Use code 123-456 to finish signing in."), "123456");
+  assert.equal(extractOtp("登录提醒", "您的验证码：789-012，5分钟内有效。"), "789012");
+  assert.equal(extractOtp("Security verification", "Your verification code is A7K9P2."), "A7K9P2");
+  assert.equal(extractOtp("安全验证", "安全码：9X4K2M8（10分钟内有效）"), "9X4K2M8");
+  assert.equal(extractOtp("Verify link", "Click https://example.com/verify/A7K9P2 to continue"), "");
 });
 
 test("computeThreadKey groups replies by normalized subject", () => {
