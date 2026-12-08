@@ -10,7 +10,6 @@
     "dev": "npm run build && wrangler dev",
     "deploy": "npm run build && wrangler deploy",
     "init": "node scripts/init.mjs",
-    "migrate": "node scripts/migrate.mjs",
     "test": "npm run build && node --test tests/*.test.mjs",
     "check": "node --check worker/src/index.js && node --check worker/src/helpers.js && node --check worker/src/config.js"
   },

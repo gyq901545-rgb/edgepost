@@ -88,7 +88,7 @@ prompt-injection sanitizing, and a bundled MCP server.
 ## 🚀 Quick start (≈ 5 minutes)
 
 ```bash
-git clone https://github.com/you/edgepost.git && cd edgepost
+git clone https://github.com/gyq901545-rgb/edgepost.git && cd edgepost
 npm install          # only wrangler is needed
 npm run init         # interactive: creates D1 (+R2), writes wrangler.toml, pushes secrets
 ```
