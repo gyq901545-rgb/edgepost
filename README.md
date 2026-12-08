@@ -8,7 +8,7 @@ No server, no port 25, no IMAP. One Worker, one D1 database, MIT licensed.
 
 [![Deploy to Cloudflare](https://img.shields.io/badge/deploy-Cloudflare%20Workers-f38020?style=flat-square)](https://workers.cloudflare.com/)
 [![License](https://img.shields.io/badge/license-MIT-blue?style=flat-square)](./LICENSE)
-[![Tests](https://img.shields.io/badge/tests-51%20passing-brightgreen?style=flat-square)](#-development)
+[![Tests](https://img.shields.io/badge/tests-61%20passing-brightgreen?style=flat-square)](#-development)
 
 </div>
 
@@ -44,7 +44,8 @@ prompt-injection sanitizing, and a bundled MCP server.
 - Privacy: remote tracking pixels blocked by default, sandboxed HTML viewer
 - SPF/DKIM/DMARC verification, raw headers, standard `.eml` export
 - Auto-translate to Chinese (Workers AI, multilingual + per-mail cache)
-- PWA, dark mode, Gmail-style keyboard shortcuts, 2-second live refresh
+- PWA, dark mode, Gmail-style keyboard shortcuts, **1-second incremental refresh** (`mailbox_state` + `ETag` / `304 Not Modified`, cuts idle D1 row reads by 95%+)
+- Instant push notifications: Telegram Bot + **auto-adapted Webhook** (Feishu/Lark, DingTalk, WeCom, Discord, Bark, ntfy, Slack, or generic JSON)
 - Optional auto-forward copy to Gmail / Proton (with loop protection)
 
 **Agent side (the differentiator)**

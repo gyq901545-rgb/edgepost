@@ -4,7 +4,7 @@
     const EP_FROM_NAME = EP.defaultFromName || "";
     const BASE_TITLE = EP.brandTitle || document.title || "EdgePost";
     const PAGE_SIZE = 30;
-    const POLL_MS = 2000;
+    const POLL_MS = 1000;
 
     let activeTab = "inbox"; // inbox | starred | archive | spam | trash | sent | drafts
     let currentDetail = null;
@@ -33,6 +33,8 @@
     let focusedIdx = -1;
     let lastKnownMaxId = 0;
     let lastInboxSig = "";
+    let lastInboxEtag = "";
+    let lastInboxQueryKey = "";
     let lastGeneratedAlias = "";
     let pollTimer = null;
     let pollInFlight = false;
@@ -239,7 +241,7 @@
     function syncTopToggles() {
       $("autoTransBtn").textContent = autoTranslate ? "🌐 自动译：开" : "🌐 自动译：关";
       $("autoTransBtn").classList.toggle("btn-toggle-on", autoTranslate);
-      $("autoRefreshBtn").textContent = autoRefresh ? "⚡ 2秒刷新" : "⚡ 刷新：关";
+      $("autoRefreshBtn").textContent = autoRefresh ? "⚡ 1秒刷新" : "⚡ 刷新：关";
       $("autoRefreshBtn").classList.toggle("btn-toggle-on", autoRefresh);
       $("desktopNotifBtn").textContent = desktopNotif ? "🔔 通知：开" : "🔔 通知：关";
       $("desktopNotifBtn").classList.toggle("btn-toggle-on", desktopNotif);
@@ -505,8 +507,33 @@
       if (hasAttOnly) params.set("has_attachment", "1");
       if (activeLabelFilter) params.set("label", activeLabelFilter);
       if (groupedView) params.set("grouped", "1");
+      const queryStr = params.toString();
       try {
-        const data = await api("/inbox?" + params.toString());
+        const reqHeaders = { "Content-Type": "application/json" };
+        if (silent && !append && lastInboxEtag && lastInboxQueryKey === queryStr) {
+          reqHeaders["If-None-Match"] = lastInboxEtag;
+        }
+        const res = await fetch("/inbox?" + queryStr, {
+          credentials: "same-origin",
+          headers: reqHeaders,
+        });
+        if (res.status === 401) {
+          stopAutoPoll();
+          lastInboxEtag = "";
+          lastInboxQueryKey = "";
+          $("appView").classList.add("hidden");
+          $("loginView").classList.remove("hidden");
+          throw new Error("unauthorized");
+        }
+        if (res.status === 304) {
+          return;
+        }
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) throw new Error(data.error || (data.result && data.result.message) || ("HTTP " + res.status));
+        if (!append) {
+          lastInboxEtag = res.headers.get("ETag") || "";
+          lastInboxQueryKey = queryStr;
+        }
         const items = data.items || [];
         const total = Number(data.total ?? items.length);
         const unreadCount = Number(data.unread_count ?? 0);
@@ -1466,7 +1493,12 @@
       st.classList.add("hidden");
       try {
         const res = await api("/settings/test-notify", { method: "POST", body: JSON.stringify({}) });
-        st.textContent = res.ok ? "🚀 测试推送发送成功，请检查手机通知！" : ("推送失败：" + JSON.stringify(res.results));
+        const summary = Array.isArray(res.results)
+          ? res.results.map((r) => (r.channel === "webhook" && r.platform ? `webhook:${r.platform}` : r.channel) + (r.ok ? "✓" : "✗")).join(" / ")
+          : "";
+        st.textContent = res.ok
+          ? ("🚀 测试推送发送成功" + (summary ? "（" + summary + "）" : "") + "，请检查手机通知！")
+          : ("推送失败：" + JSON.stringify(res.results));
         st.className = "status-msg " + (res.ok ? "status-ok" : "status-err");
       } catch (err) {
         st.textContent = "测试失败：" + err.message;
@@ -1637,24 +1669,26 @@
       autoRefresh = !autoRefresh;
       try { localStorage.setItem("edgepost_auto_refresh", autoRefresh ? "1" : "0"); } catch {}
       syncTopToggles();
-      if (autoRefresh) { startAutoPoll(); loadInbox({ silent: true }); showToast("已开启 2 秒极速自动刷新"); }
+      if (autoRefresh) { startAutoPoll(); loadInbox({ silent: true }); showToast("已开启 1 秒增量自动刷新"); }
       else { stopAutoPoll(); showToast("已关闭自动刷新"); }
     };
 
     document.addEventListener("visibilitychange", () => {
       if (!document.hidden) {
         document.title = BASE_TITLE;
-        if (autoRefresh && isFolderTab(activeTab) && !$("appView").classList.contains("hidden") && Date.now() - lastPollAt > 800) loadInbox({ silent: true });
+        if (autoRefresh && isFolderTab(activeTab) && !$("appView").classList.contains("hidden") && Date.now() - lastPollAt > 400) loadInbox({ silent: true });
       }
     });
     window.addEventListener("focus", () => {
       document.title = BASE_TITLE;
-      if (autoRefresh && isFolderTab(activeTab) && !$("appView").classList.contains("hidden") && Date.now() - lastPollAt > 800) loadInbox({ silent: true });
+      if (autoRefresh && isFolderTab(activeTab) && !$("appView").classList.contains("hidden") && Date.now() - lastPollAt > 400) loadInbox({ silent: true });
     });
 
     $("refreshBtn").onclick = () => {
       document.title = BASE_TITLE;
       lastInboxSig = "";
+      lastInboxEtag = "";
+      lastInboxQueryKey = "";
       if (isFolderTab(activeTab)) loadInbox();
       else if (activeTab === "sent") loadSent();
       else loadDrafts();

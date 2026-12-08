@@ -11,6 +11,7 @@
  *   GET    /latest | /links | /otp
  */
 import { isUnrestricted, userCanAccessAddress } from "../auth.js";
+import { bumpMailboxVersion, getMailboxVersion } from "../db/schema.js";
 import { extractEmailAddress, normalizeThreadSubject, parseLinksJson } from "../mail/mime.js";
 import { needsTranslation, translateAndPersistRow, translateLineList } from "../mail/translate.js";
 import { enrichRow, fetchEmailAttachmentsPayload, fetchThreadMessages, parseJsonObj } from "../mail/queries.js";
@@ -22,6 +23,38 @@ import {
   parseSearchQuery,
 } from "../helpers.js";
 import { boundedString, clampInt, parseIdList, parsePositiveInt, readJsonBody } from "../validate.js";
+
+/**
+ * Fast 32-bit FNV-1a hash (hex) for keying inbox query ETags.
+ * @param {string} str
+ * @returns {string}
+ */
+function fnv1aHex(str) {
+  let h = 0x811c9dc5;
+  for (let i = 0; i < str.length; i++) {
+    h ^= str.charCodeAt(i);
+    h = Math.imul(h, 0x01000193);
+  }
+  return (h >>> 0).toString(16).padStart(8, "0");
+}
+
+/**
+ * RFC 9110 weak ETag comparison for `If-None-Match` headers.
+ * @param {string | null} headerVal
+ * @param {string} currentEtag
+ * @returns {boolean}
+ */
+function matchesIfNoneMatch(headerVal, currentEtag) {
+  if (!headerVal) return false;
+  const normCurrent = currentEtag.replace(/^W\//i, "").trim();
+  for (const rawPart of headerVal.split(",")) {
+    const token = rawPart.trim();
+    if (!token) continue;
+    if (token === "*") return true;
+    if (token.replace(/^W\//i, "").trim() === normCurrent) return true;
+  }
+  return false;
+}
 
 /**
  * Handle authenticated inbound-message routes. Returns `null` if unmatched.
@@ -41,6 +74,32 @@ export async function handleMessageRoutes(ctx) {
     const grouped = url.searchParams.get("grouped") === "1" || url.searchParams.get("grouped") === "true";
     const limit = clampInt(url.searchParams.get("limit"), 30, 1, 100);
     const offset = clampInt(url.searchParams.get("offset"), 0, 0, 100000);
+
+    const stateVersion = await getMailboxVersion(env.MAIL_DB);
+    const querySig = [
+      user.email || "",
+      user.role || "",
+      (user.prefixes || []).join(","),
+      folderParam,
+      toFilter,
+      labelFilter,
+      qFilter,
+      unreadOnly ? "1" : "0",
+      hasAttOnly ? "1" : "0",
+      grouped ? "1" : "0",
+      String(limit),
+      String(offset),
+    ].join("|");
+    const etag = `"m${stateVersion}-${fnv1aHex(querySig)}"`;
+    const inboxHeaders = {
+      ETag: etag,
+      "X-Mailbox-State": String(stateVersion),
+      "Cache-Control": "no-cache, private",
+      Vary: "Cookie, Authorization",
+    };
+    if (matchesIfNoneMatch(request.headers.get("if-none-match"), etag)) {
+      return new Response(null, { status: 304, headers: inboxHeaders });
+    }
 
     const parsedQ = parseSearchQuery(qFilter);
     /** @type {string[]} */
@@ -216,19 +275,23 @@ export async function handleMessageRoutes(ctx) {
       items = folded.slice(0, limit);
     }
 
-    return Response.json({
-      ok: true,
-      folder: folderParam,
-      grouped,
-      items,
-      total,
-      unread_count: unreadCount,
-      counts,
-      all_labels: [...labelSet].sort(),
-      offset,
-      limit,
-      has_more: offset + (res.results || []).length < total,
-    });
+    return Response.json(
+      {
+        ok: true,
+        folder: folderParam,
+        grouped,
+        items,
+        total,
+        unread_count: unreadCount,
+        counts,
+        all_labels: [...labelSet].sort(),
+        offset,
+        limit,
+        has_more: offset + (res.results || []).length < total,
+        state_version: stateVersion,
+      },
+      { headers: inboxHeaders }
+    );
   }
 
   if (request.method === "POST" && path === "/messages/star") {
@@ -240,7 +303,9 @@ export async function handleMessageRoutes(ctx) {
     const res = await env.MAIL_DB.prepare(`UPDATE inbound_emails SET is_starred = ? WHERE id IN (${ph}) ${scopeAnd}`)
       .bind(val, ...ids, ...scopeSql.binds)
       .run();
-    return Response.json({ ok: true, updated: Number(res.meta?.changes || 0), is_starred: Boolean(val) });
+    const updated = Number(res.meta?.changes || 0);
+    if (updated > 0) await bumpMailboxVersion(env.MAIL_DB);
+    return Response.json({ ok: true, updated, is_starred: Boolean(val) });
   }
 
   if (request.method === "POST" && path === "/messages/move") {
@@ -256,7 +321,9 @@ export async function handleMessageRoutes(ctx) {
     const res = await env.MAIL_DB.prepare(`UPDATE inbound_emails SET folder = ?, trashed_at = ? WHERE id IN (${ph}) ${scopeAnd}`)
       .bind(target, trashedAt, ...ids, ...scopeSql.binds)
       .run();
-    return Response.json({ ok: true, updated: Number(res.meta?.changes || 0), folder: target });
+    const updated = Number(res.meta?.changes || 0);
+    if (updated > 0) await bumpMailboxVersion(env.MAIL_DB);
+    return Response.json({ ok: true, updated, folder: target });
   }
 
   if (request.method === "POST" && path === "/messages/labels") {
@@ -284,6 +351,7 @@ export async function handleMessageRoutes(ctx) {
         .run();
       updated += 1;
     }
+    if (updated > 0) await bumpMailboxVersion(env.MAIL_DB);
     return Response.json({ ok: true, updated });
   }
 
@@ -294,7 +362,9 @@ export async function handleMessageRoutes(ctx) {
       const res = await env.MAIL_DB.prepare(`UPDATE inbound_emails SET is_read = ? ${scopeWhere}`)
         .bind(isReadVal, ...scopeSql.binds)
         .run();
-      return Response.json({ ok: true, updated: Number(res.meta?.changes || 0), is_read: Boolean(isReadVal) });
+      const updated = Number(res.meta?.changes || 0);
+      if (updated > 0) await bumpMailboxVersion(env.MAIL_DB);
+      return Response.json({ ok: true, updated, is_read: Boolean(isReadVal) });
     }
     const ids = parseIdList(body.ids);
     if (!ids.length) return Response.json({ ok: false, error: "require ids or all:true" }, { status: 400 });
@@ -302,7 +372,9 @@ export async function handleMessageRoutes(ctx) {
     const res = await env.MAIL_DB.prepare(`UPDATE inbound_emails SET is_read = ? WHERE id IN (${ph}) ${scopeAnd}`)
       .bind(isReadVal, ...ids, ...scopeSql.binds)
       .run();
-    return Response.json({ ok: true, updated: Number(res.meta?.changes || 0), is_read: Boolean(isReadVal) });
+    const updated = Number(res.meta?.changes || 0);
+    if (updated > 0) await bumpMailboxVersion(env.MAIL_DB);
+    return Response.json({ ok: true, updated, is_read: Boolean(isReadVal) });
   }
 
   if (request.method === "POST" && path === "/messages/batch-delete") {
@@ -317,7 +389,9 @@ export async function handleMessageRoutes(ctx) {
       const res = await env.MAIL_DB.prepare(`DELETE FROM inbound_emails WHERE folder = 'trash' ${scopeAnd}`)
         .bind(...scopeSql.binds)
         .run();
-      return Response.json({ ok: true, deleted: Number(res.meta?.changes || 0), hard: true });
+      const deleted = Number(res.meta?.changes || 0);
+      if (deleted > 0) await bumpMailboxVersion(env.MAIL_DB);
+      return Response.json({ ok: true, deleted, hard: true });
     }
     if (body.older_than_days !== undefined) {
       const days = clampInt(body.older_than_days, 30, 1, 3650);
@@ -331,14 +405,18 @@ export async function handleMessageRoutes(ctx) {
         const res = await env.MAIL_DB.prepare(`DELETE FROM inbound_emails WHERE received_at < ? ${scopeAnd}`)
           .bind(cutoff, ...scopeSql.binds)
           .run();
-        return Response.json({ ok: true, deleted: Number(res.meta?.changes || 0), hard: true });
+        const deleted = Number(res.meta?.changes || 0);
+        if (deleted > 0) await bumpMailboxVersion(env.MAIL_DB);
+        return Response.json({ ok: true, deleted, hard: true });
       }
       const res = await env.MAIL_DB.prepare(
         `UPDATE inbound_emails SET folder = 'trash', trashed_at = ? WHERE received_at < ? AND folder != 'trash' ${scopeAnd}`
       )
         .bind(Date.now(), cutoff, ...scopeSql.binds)
         .run();
-      return Response.json({ ok: true, deleted: Number(res.meta?.changes || 0), hard: false });
+      const deleted = Number(res.meta?.changes || 0);
+      if (deleted > 0) await bumpMailboxVersion(env.MAIL_DB);
+      return Response.json({ ok: true, deleted, hard: false });
     }
     const ids = parseIdList(body.ids);
     if (!ids.length) return Response.json({ ok: false, error: "require ids, older_than_days, or empty_trash" }, { status: 400 });
@@ -352,12 +430,16 @@ export async function handleMessageRoutes(ctx) {
       const oph = ownedIds.map(() => "?").join(",");
       await deleteAttachmentsForEmailIds(env.MAIL_DB, env, ownedIds);
       const res = await env.MAIL_DB.prepare(`DELETE FROM inbound_emails WHERE id IN (${oph})`).bind(...ownedIds).run();
-      return Response.json({ ok: true, deleted: Number(res.meta?.changes || 0), hard: true });
+      const deleted = Number(res.meta?.changes || 0);
+      if (deleted > 0) await bumpMailboxVersion(env.MAIL_DB);
+      return Response.json({ ok: true, deleted, hard: true });
     }
     const res = await env.MAIL_DB.prepare(`UPDATE inbound_emails SET folder = 'trash', trashed_at = ? WHERE id IN (${ph}) ${scopeAnd}`)
       .bind(Date.now(), ...ids, ...scopeSql.binds)
       .run();
-    return Response.json({ ok: true, deleted: Number(res.meta?.changes || 0), hard: false });
+    const deleted = Number(res.meta?.changes || 0);
+    if (deleted > 0) await bumpMailboxVersion(env.MAIL_DB);
+    return Response.json({ ok: true, deleted, hard: false });
   }
 
   if (request.method === "POST" && path.startsWith("/translate/")) {
@@ -370,6 +452,7 @@ export async function handleMessageRoutes(ctx) {
     if (!userCanAccessAddress(user, row.recipient)) return Response.json({ ok: false, error: "forbidden" }, { status: 403 });
     try {
       const item = await translateAndPersistRow(env.MAIL_DB, row, force, env, enrichRow);
+      await bumpMailboxVersion(env.MAIL_DB);
       const [{ attachments, inlineCidMap }, threadMessages] = await Promise.all([
         fetchEmailAttachmentsPayload(env.MAIL_DB, id),
         fetchThreadMessages(env.MAIL_DB, row),
@@ -486,6 +569,7 @@ export async function handleMessageRoutes(ctx) {
                 .run();
             }
           }
+          await bumpMailboxVersion(env.MAIL_DB);
         }
       } catch (err) {
         return Response.json({ ok: false, error: `批量翻译失败：${String(err?.message || err)}`, results }, { status: 502 });
@@ -532,6 +616,7 @@ export async function handleMessageRoutes(ctx) {
     const peek = url.searchParams.get("peek") === "1" || url.searchParams.get("peek") === "true";
     if (!peek && !row.is_read) {
       await env.MAIL_DB.prepare(`UPDATE inbound_emails SET is_read = 1 WHERE id = ?`).bind(id).run();
+      await bumpMailboxVersion(env.MAIL_DB);
       row.is_read = 1;
     }
     const [{ attachments, inlineCidMap }, threadMessages] = await Promise.all([
@@ -555,9 +640,11 @@ export async function handleMessageRoutes(ctx) {
     if (hard) {
       await deleteAttachmentsForEmailIds(env.MAIL_DB, env, [id]);
       await env.MAIL_DB.prepare(`DELETE FROM inbound_emails WHERE id = ?`).bind(id).run();
+      await bumpMailboxVersion(env.MAIL_DB);
       return Response.json({ ok: true, deleted: id, hard: true });
     }
     await env.MAIL_DB.prepare(`UPDATE inbound_emails SET folder = 'trash', trashed_at = ? WHERE id = ?`).bind(Date.now(), id).run();
+    await bumpMailboxVersion(env.MAIL_DB);
     return Response.json({ ok: true, deleted: id, hard: false, folder: "trash" });
   }
 

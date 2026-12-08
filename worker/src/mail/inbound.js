@@ -5,7 +5,7 @@
  * loop protection), optionally translates to Chinese, persists message & attachments
  * to D1/R2, and dispatches async push notifications & agent webhooks.
  */
-import { ensureSchema } from "../db/schema.js";
+import { bumpMailboxVersion, ensureSchema } from "../db/schema.js";
 import { dispatchAgentWebhook } from "../agent/webhook.js";
 import {
   computeThreadKey,
@@ -215,6 +215,9 @@ export async function handleInboundEmail(message, env, ctx, cfg) {
     .run();
 
   const insertedEmailId = Number(insertRes.meta?.last_row_id || 0);
+  if (insertedEmailId > 0) {
+    await bumpMailboxVersion(env.MAIL_DB);
+  }
   if (insertedEmailId > 0 && parsedAttachments.length > 0) {
     for (const att of parsedAttachments) {
       try {

@@ -536,11 +536,136 @@ export async function saveSettingsMap(db, updates) {
   }
 }
 
+/**
+ * Auto-detect popular notification webhook platforms from the destination URL.
+ * @param {string} rawUrl
+ * @returns {"feishu" | "dingtalk" | "wecom" | "discord" | "bark" | "ntfy" | "slack" | "generic"}
+ */
+export function detectWebhookPlatform(rawUrl) {
+  let u;
+  try {
+    u = new URL(String(rawUrl || "").trim());
+  } catch {
+    return "generic";
+  }
+  const host = u.hostname.toLowerCase();
+  const pathname = u.pathname.toLowerCase();
+  if (host === "open.feishu.cn" || host.endsWith(".feishu.cn") || host === "open.larksuite.com" || host.endsWith(".larksuite.com")) {
+    return "feishu";
+  }
+  if (host === "oapi.dingtalk.com" || host.endsWith(".dingtalk.com")) {
+    return "dingtalk";
+  }
+  if (host === "qyapi.weixin.qq.com" && pathname.includes("/webhook/")) {
+    return "wecom";
+  }
+  if ((host === "discord.com" || host === "discordapp.com" || host.endsWith(".discord.com")) && pathname.includes("/api/webhooks/")) {
+    return "discord";
+  }
+  if (host === "hooks.slack.com") {
+    return "slack";
+  }
+  if (host === "api.day.app" || host.endsWith(".day.app") || /(^|\.)bark\./i.test(host)) {
+    return "bark";
+  }
+  if (host === "ntfy.sh" || host.endsWith(".ntfy.sh") || host.startsWith("ntfy.")) {
+    return "ntfy";
+  }
+  return "generic";
+}
+
+/**
+ * Build a platform-compatible webhook POST payload & headers from a target URL.
+ * @param {string} rawUrl
+ * @param {Record<string, any>} mail
+ * @param {{ title: string, text: string }} msg
+ */
+export function buildWebhookRequest(rawUrl, mail, { title, text }) {
+  const url = String(rawUrl || "").trim();
+  const platform = detectWebhookPlatform(url);
+  /** @type {Record<string, string>} */
+  const headers = { "Content-Type": "application/json", "User-Agent": "edgepost/1.0" };
+
+  if (platform === "feishu") {
+    return {
+      url,
+      platform,
+      headers,
+      body: JSON.stringify({ msg_type: "text", content: { text } }),
+    };
+  }
+  if (platform === "dingtalk" || platform === "wecom") {
+    return {
+      url,
+      platform,
+      headers,
+      body: JSON.stringify({ msgtype: "text", text: { content: text } }),
+    };
+  }
+  if (platform === "discord") {
+    return {
+      url,
+      platform,
+      headers,
+      body: JSON.stringify({ content: text.slice(0, 1990) }),
+    };
+  }
+  if (platform === "slack") {
+    return {
+      url,
+      platform,
+      headers,
+      body: JSON.stringify({ text }),
+    };
+  }
+  if (platform === "bark") {
+    /** @type {Record<string, string>} */
+    const barkPayload = {
+      title: String(title || "EdgePost").slice(0, 120),
+      body: text.slice(0, 1500),
+      group: "EdgePost",
+    };
+    if (mail.primary_link) barkPayload.url = String(mail.primary_link);
+    if (mail.otp_code) {
+      barkPayload.copy = String(mail.otp_code);
+      barkPayload.autoCopy = "1";
+    }
+    return { url, platform, headers, body: JSON.stringify(barkPayload) };
+  }
+  if (platform === "ntfy") {
+    const safeOtp = String(mail.otp_code || "").replace(/[^\x20-\x7e]/g, "");
+    /** @type {Record<string, string>} */
+    const ntfyHeaders = {
+      "Content-Type": "text/plain; charset=utf-8",
+      "User-Agent": "edgepost/1.0",
+      Title: safeOtp ? `EdgePost OTP: ${safeOtp}` : "EdgePost New Mail",
+      Tags: "envelope",
+    };
+    if (mail.primary_link && /^https?:\/\/[\x21-\x7e]+$/.test(String(mail.primary_link))) {
+      ntfyHeaders.Click = String(mail.primary_link);
+    }
+    return { url, platform, headers: ntfyHeaders, body: text };
+  }
+
+  return {
+    url,
+    platform: "generic",
+    headers,
+    body: JSON.stringify({
+      event: "mail.received",
+      text,
+      title,
+      ...mail,
+    }),
+  };
+}
+
 export async function dispatchNotifications(settings, mail) {
   const results = [];
   const subjShow = mail.subject_zh && mail.subject_zh !== mail.subject
     ? `${mail.subject_zh}\n(${mail.subject})`
     : (mail.subject || "(无主题)");
+  const title = `新邮件: ${mail.subject_zh || mail.subject || "(无主题)"}`;
   const lines = [
     `📩 新邮件 · ${mail.recipient}`,
     `发件：${mail.sender}`,
@@ -569,20 +694,41 @@ export async function dispatchNotifications(settings, mail) {
   }
 
   if (settings.notify_webhook_enabled === "1" && settings.notify_webhook_url) {
+    const req = buildWebhookRequest(settings.notify_webhook_url, mail, { title, text: textMsg });
     try {
-      const r = await fetch(settings.notify_webhook_url.trim(), {
+      const r = await fetch(req.url, {
         method: "POST",
-        headers: { "Content-Type": "application/json", "User-Agent": "edgepost/1.0" },
-        body: JSON.stringify({
-          event: "mail.received",
-          text: textMsg,
-          title: `新邮件: ${mail.subject_zh || mail.subject}`,
-          ...mail,
-        }),
+        headers: req.headers,
+        body: req.body,
       });
-      results.push({ channel: "webhook", ok: r.ok, status: r.status });
+      let ok = r.ok;
+      let apiErr = "";
+      if (ok && (req.platform === "feishu" || req.platform === "dingtalk" || req.platform === "wecom")) {
+        try {
+          const rawBody = await r.text();
+          if (rawBody) {
+            const parsed = JSON.parse(rawBody);
+            if (req.platform === "feishu" && typeof parsed?.code === "number" && parsed.code !== 0) {
+              ok = false;
+              apiErr = String(parsed.msg || `code ${parsed.code}`);
+            } else if ((req.platform === "dingtalk" || req.platform === "wecom") && typeof parsed?.errcode === "number" && parsed.errcode !== 0) {
+              ok = false;
+              apiErr = String(parsed.errmsg || `errcode ${parsed.errcode}`);
+            }
+          }
+        } catch {
+          // Non-JSON 2xx response is treated as accepted
+        }
+      }
+      results.push({
+        channel: "webhook",
+        platform: req.platform,
+        ok,
+        status: r.status,
+        ...(apiErr ? { error: apiErr } : {}),
+      });
     } catch (err) {
-      results.push({ channel: "webhook", ok: false, error: String(err?.message || err) });
+      results.push({ channel: "webhook", platform: req.platform, ok: false, error: String(err?.message || err) });
     }
   }
   return results;

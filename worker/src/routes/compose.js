@@ -8,6 +8,7 @@
  *   DELETE /drafts/:id
  */
 import { isUnrestricted, userCanAccessAddress } from "../auth.js";
+import { bumpMailboxVersion } from "../db/schema.js";
 import { providerStatus, sendEmail } from "../providers/index.js";
 import {
   computeThreadKey,
@@ -240,6 +241,7 @@ export async function handleComposeRoutes(ctx) {
       if (draftId !== null) {
         try {
           await env.MAIL_DB.prepare(`DELETE FROM mail_drafts WHERE id = ?`).bind(draftId).run();
+          await bumpMailboxVersion(env.MAIL_DB);
         } catch {}
       }
     }
@@ -300,6 +302,7 @@ export async function handleComposeRoutes(ctx) {
           id
         )
         .run();
+      await bumpMailboxVersion(env.MAIL_DB);
       return Response.json({ ok: true, id, updated_at: now });
     }
     const ins = await env.MAIL_DB.prepare(
@@ -321,6 +324,7 @@ export async function handleComposeRoutes(ctx) {
         now
       )
       .run();
+    await bumpMailboxVersion(env.MAIL_DB);
     return Response.json({ ok: true, id: Number(ins.meta?.last_row_id || 0), updated_at: now });
   }
 
@@ -332,6 +336,7 @@ export async function handleComposeRoutes(ctx) {
       return Response.json({ ok: false, error: "forbidden" }, { status: 403 });
     }
     await env.MAIL_DB.prepare(`DELETE FROM mail_drafts WHERE id = ?`).bind(did).run();
+    await bumpMailboxVersion(env.MAIL_DB);
     return Response.json({ ok: true, deleted: did });
   }
 

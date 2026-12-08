@@ -222,8 +222,54 @@ export async function ensureSchema(db) {
     )
     .run();
 
+  await db
+    .prepare(
+      `CREATE TABLE IF NOT EXISTS mailbox_state (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        version INTEGER NOT NULL DEFAULT 1,
+        updated_at INTEGER NOT NULL DEFAULT 0
+      )`
+    )
+    .run();
+  await db.prepare(`INSERT OR IGNORE INTO mailbox_state (id, version, updated_at) VALUES (1, 1, 0)`).run();
+
   await db.prepare(`CREATE INDEX IF NOT EXISTS idx_sent_time ON sent_emails(sent_at DESC)`).run();
   await db.prepare(`CREATE INDEX IF NOT EXISTS idx_sent_thread_key ON sent_emails(thread_key, sent_at DESC)`).run();
 
   _readyDbs.add(db);
+}
+
+/**
+ * Read the monotonic mailbox state version (single primary-key row lookup).
+ * @param {import("../types.js").D1Database} db
+ * @returns {Promise<number>}
+ */
+export async function getMailboxVersion(db) {
+  try {
+    const row = await db.prepare(`SELECT version FROM mailbox_state WHERE id = 1`).first();
+    const v = Number(row?.version || 1);
+    return Number.isFinite(v) && v >= 1 ? v : 1;
+  } catch {
+    return 1;
+  }
+}
+
+/**
+ * Atomically increment the mailbox state version so conditional `/inbox`
+ * polls (`If-None-Match`) invalidate cleanly on the next refresh tick.
+ * @param {import("../types.js").D1Database} db
+ * @returns {Promise<void>}
+ */
+export async function bumpMailboxVersion(db) {
+  try {
+    await db
+      .prepare(
+        `INSERT INTO mailbox_state (id, version, updated_at) VALUES (1, 2, ?)
+         ON CONFLICT(id) DO UPDATE SET version = version + 1, updated_at = excluded.updated_at`
+      )
+      .bind(Date.now())
+      .run();
+  } catch {
+    // Non-fatal in minimal test mocks without mailbox_state
+  }
 }

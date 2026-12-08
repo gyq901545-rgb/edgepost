@@ -10,7 +10,7 @@
  *   4. Sweep any orphaned `email_attachment_chunks` rows whose parent attachment was deleted.
  *   5. Report count of expired (non-revoked) agent tokens for operational visibility.
  */
-import { ensureSchema } from "./schema.js";
+import { bumpMailboxVersion, ensureSchema } from "./schema.js";
 import { ensureAgentSchema } from "../agent/tokens.js";
 import { deleteAttachmentsForEmailIds } from "../helpers.js";
 
@@ -66,6 +66,10 @@ export async function runScheduledMaintenance(env, cfg, nowMs = Date.now()) {
       const del = await db.prepare(`DELETE FROM inbound_emails WHERE id IN (${ph})`).bind(...ids).run();
       purgedSpam = Number(del.meta?.changes || 0);
     }
+  }
+
+  if (purgedTrash > 0 || purgedSpam > 0) {
+    await bumpMailboxVersion(db);
   }
 
   const usageWindowMin = Math.max(10, Number(cfg.retention?.usageWindowMinutes ?? 60));
