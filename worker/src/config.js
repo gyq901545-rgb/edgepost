@@ -1,0 +1,143 @@
+/**
+ * EdgePost runtime configuration.
+ *
+ * Every deployment-specific value (domain, brand, forwarding, provider) lives
+ * here and comes from Worker env vars / secrets — never hard-coded in routes.
+ * Self-hosters only need to set MAIL_DOMAIN + one provider key to get going.
+ */
+
+const DEFAULT_ATTACH_LIMITS = { maxPerEmail: 12, maxBytesPerAtt: 12 * 1024 * 1024, maxBytesPerEmail: 18 * 1024 * 1024 };
+
+function csv(raw) {
+  return String(raw || "")
+    .split(",")
+    .map((s) => s.trim().toLowerCase())
+    .filter(Boolean);
+}
+
+export function loadConfig(env = {}) {
+  const domain = String(env.MAIL_DOMAIN || "").trim().toLowerCase();
+  if (!domain || !/^[a-z0-9.-]+\.[a-z]{2,}$/.test(domain)) {
+    // Fail loudly in /health and routes rather than silently using someone else's domain.
+    return {
+      invalid: true,
+      error: "MAIL_DOMAIN is missing or invalid (set it to the domain you routed to this Worker, e.g. mail.example.com)",
+      domain: "",
+      brandTitle: "EdgePost",
+      brandShort: "EdgePost",
+      brandTagline: "",
+      defaultFrom: "",
+      defaultFromName: "",
+      forwardTargets: [],
+      publicBaseUrl: "",
+      provider: "resend",
+      r2: Boolean(env.ATTACH_BUCKET),
+      translateEnabled: Boolean(env.AI) && String(env.ENABLE_TRANSLATE || "1") !== "0",
+      multiUser: String(env.MULTI_USER || "0") === "1" || Boolean(env.USERS_JSON),
+      users: parseUsers(env),
+      agent: parseAgent(env, ""),
+      limits: DEFAULT_ATTACH_LIMITS,
+      features: baseFeatures(env),
+    };
+  }
+
+  const brandTitle = String(env.BRAND_TITLE || "").trim() || `${domain} Webmail`;
+  const brandShort = String(env.BRAND_SHORT || "").trim() || "EdgePost";
+  const brandTagline =
+    String(env.BRAND_TAGLINE || "").trim() ||
+    "Cloudflare-edge personal mail domain: aliases, folders, attachments, filter rules, IMAP-free AI access.";
+  const defaultFromName = String(env.DEFAULT_FROM_NAME || "").trim();
+  const defaultFromRaw = String(env.DEFAULT_FROM || "").trim();
+  const defaultFrom = defaultFromRaw || (defaultFromName ? `${defaultFromName} <hello@${domain}>` : `EdgePost <hello@${domain}>`);
+
+  return {
+    invalid: false,
+    domain,
+    brandTitle,
+    brandShort,
+    brandTagline,
+    defaultFrom,
+    defaultFromName,
+    forwardTargets: csv(env.FORWARD_TARGETS),
+    publicBaseUrl: String(env.PUBLIC_BASE_URL || "").replace(/\/$/, ""),
+    provider: String(env.MAIL_PROVIDER || "resend").toLowerCase(),
+    r2: Boolean(env.ATTACH_BUCKET),
+    translateEnabled: Boolean(env.AI) && String(env.ENABLE_TRANSLATE || "1") !== "0",
+    multiUser: String(env.MULTI_USER || "0") === "1" || Boolean(env.USERS_JSON),
+    users: parseUsers(env),
+    agent: parseAgent(env, domain),
+    limits: {
+      maxPerEmail: Number(env.MAX_ATTACHMENTS_PER_EMAIL || DEFAULT_ATTACH_LIMITS.maxPerEmail),
+      maxBytesPerAtt: Number(env.MAX_ATTACHMENT_BYTES || (Boolean(env.ATTACH_BUCKET) ? 25 * 1024 * 1024 : 12 * 1024 * 1024)),
+      maxBytesPerEmail: Number(env.MAX_EMAIL_ATTACHMENT_BYTES || DEFAULT_ATTACH_LIMITS.maxBytesPerEmail),
+    },
+    features: baseFeatures(env),
+  };
+}
+
+/** Optional multi-user table: USERS_JSON=[{"email":"a@x.com","password":"..","role":"admin"}] */
+function parseUsers(env) {
+  const raw = String(env.USERS_JSON || "").trim();
+  if (!raw) return [];
+  try {
+    const arr = JSON.parse(raw);
+    if (!Array.isArray(arr)) return [];
+    return arr
+      .filter((u) => u && typeof u.email === "string")
+      .map((u) => ({
+        email: u.email.toLowerCase(),
+        password: String(u.password || ""),
+        role: u.role === "admin" ? "admin" : "user",
+        prefixes: Array.isArray(u.prefixes) ? u.prefixes.map((p) => String(p).toLowerCase()) : null,
+      }));
+  } catch {
+    return [];
+  }
+}
+
+function parseAgent(env, domain) {
+  return {
+    enabled: String(env.ENABLE_AGENT_API || "1") !== "0",
+    // Max OTP/link lookups a scoped token may perform per minute (soft guard).
+    rateLimitPerMin: Number(env.AGENT_RATE_LIMIT_PER_MIN || 60),
+    // Strip prompt-injection bait / hidden text before handing mail to an LLM.
+    sanitizeForLLM: String(env.AGENT_SANITIZE || "1") !== "0",
+    webhookUrl: String(env.AGENT_WEBHOOK_URL || "").trim(),
+    webhookSecret: String(env.AGENT_WEBHOOK_SECRET || "").trim(),
+    defaultPrefixScope: String(env.AGENT_DEFAULT_PREFIX_SCOPE || "*"),
+    domain,
+  };
+}
+
+function baseFeatures(env) {
+  return [
+    "catch-all-email-worker",
+    "d1-storage",
+    Boolean(env.ATTACH_BUCKET) ? "r2-attachments" : "d1-chunked-attachments",
+    "folders-star-archive-spam-trash",
+    "drafts-forward-markdown-signature-undo-schedule",
+    "alias-ledger-and-block",
+    "labels-and-filter-rules",
+    "webhook-push-notifications",
+    "spf-dkim-dmarc-verify-and-eml-export",
+    "advanced-search-and-thread-grouping",
+    "contacts-autocomplete",
+    "html-sandbox-viewer",
+    "cid-inline-images",
+    "remote-image-privacy-blocker",
+    Boolean(env.AI) ? "auto-translate-multilang-zh" : "translate-disabled",
+    "pwa-dark-mode-shortcuts",
+    "agent-api-scoped-tokens",
+    "agent-webhook-events",
+    "mcp-server",
+  ];
+}
+
+/** Provider credentials required by each outbound adapter (for /health + init wizard). */
+export const PROVIDER_ENV_MAP = {
+  resend: ["RESEND_API_KEY"],
+  brevo: ["BREVO_API_KEY"],
+  mailgun: ["MAILGUN_API_KEY", "MAILGUN_DOMAIN"],
+  ses: ["AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_REGION"],
+  smtp2go: ["SMTP2GO_API_KEY"],
+};

@@ -1,0 +1,236 @@
+<div align="center">
+
+# 📮 EdgePost
+
+**A self-hosted mail domain on Cloudflare's edge — for humans *and* for AI agents.**
+
+No server, no port 25, no IMAP. One Worker, one D1 database, MIT licensed.
+
+[![Deploy to Cloudflare](https://img.shields.io/badge/deploy-Cloudflare%20Workers-f38020?style=flat-square)](https://workers.cloudflare.com/)
+[![License](https://img.shields.io/badge/license-MIT-blue?style=flat-square)](./LICENSE)
+[![Tests](https://img.shields.io/badge/tests-31%20passing-brightgreen?style=flat-square)](#-development)
+
+</div>
+
+---
+
+## Why another mail project?
+
+Traditional self-hosted mail (Mailcow, Stalwart, Postfix+Dovecot) means renting a
+VPS, opening port 25, warming up IP reputation, fighting spam and doing your own
+backups. Most people give up halfway.
+
+**EdgePost runs entirely on Cloudflare's free tier**: Email Routing receives mail,
+a Worker parses it, D1 stores it, R2 (optional) holds attachments, and Resend (or
+Brevo / Mailgun / SES / SMTP2GO) sends replies. There is no server to patch, and
+inbound mail never touches your own IP.
+
+And because every mailbox is an API, EdgePost is also the **mailbox your agents
+have been missing**: scoped tokens, OTP extraction, one-click sign-in links,
+prompt-injection sanitizing, and a bundled MCP server.
+
+---
+
+## ✨ Features
+
+**Mailbox (human side)**
+
+- Catch-all domain: unlimited aliases (`aws-7k3m9@yourdomain.com`), one click to create
+- Webmail with folders, star/archive/spam/trash, drafts, signatures, Markdown compose
+- 5-second undo send, scheduled send, forward with original attachments
+- Filter rules (wildcard sender / alias / subject → label, archive, spam, drop forward)
+- Alias ledger with one-click **block** (kill a leaked alias without touching the rest)
+- Attachments up to 12 MB (D1 chunked) or **25 MB** with R2, inline `cid:` images
+- Privacy: remote tracking pixels blocked by default, sandboxed HTML viewer
+- SPF/DKIM/DMARC verification, raw headers, standard `.eml` export
+- Auto-translate to Chinese (Workers AI, multilingual + per-mail cache)
+- PWA, dark mode, Gmail-style keyboard shortcuts, 2-second live refresh
+- Optional auto-forward copy to Gmail / Proton (with loop protection)
+
+**Agent side (the differentiator)**
+
+- **Scoped tokens**: `ep_<keyId>_<secret>`, stored hashed, prefix-scoped, instantly revocable
+- `GET /agent/otp` — newest verification code, supports long-poll (`wait_ms`)
+- `GET /agent/links` — login / verify / magic-link URLs, ranked
+- `GET /agent/latest` — sanitized mail JSON for LLM consumption
+- `POST /agent/send` — send from an in-scope alias
+- **Prompt-injection sanitizer**: strips zero-width chars, HTML comments, CSS-hidden nodes; flags and quotes "ignore previous instructions" style payloads
+- **Event webhook** (`mail.received`) with HMAC signature — wake n8n / Dify / your bot instead of polling
+- **MCP server** included (`mcp/server.mjs`), so Claude/Cursor can read your OTP directly
+
+---
+
+## 🏗 Architecture
+
+```
+        inbound mail                    outbound mail
+             │                               ▲
+   ┌─────────▼──────────┐          ┌─────────┴──────────┐
+   │ Cloudflare Email   │          │ Resend / Brevo /   │
+   │ Routing (catch-all)│          │ Mailgun / SES /    │
+   └─────────┬──────────┘          │ SMTP2GO (plug-in)  │
+             │  email() event      └─────────▲──────────┘
+   ┌─────────▼───────────────────────────────┴──────────┐
+   │                EdgePost Worker                      │
+   │  MIME parse → sanitize → translate → store → notify │
+   │  routes: /ui /inbox /send /aliases /settings /agent │
+   └─────────┬───────────────────────┬──────────────────┘
+             │                       │
+        ┌────▼─────┐          ┌──────▼──────┐
+        │    D1    │          │  R2 (opt.)  │
+        │ mail +   │          │ attachments │
+        │ tokens   │          │  up to 25MB │
+        └──────────┘          └─────────────┘
+```
+
+---
+
+## 🚀 Quick start (≈ 5 minutes)
+
+```bash
+git clone https://github.com/you/edgepost.git && cd edgepost
+npm install          # only wrangler is needed
+npm run init         # interactive: creates D1 (+R2), writes wrangler.toml, pushes secrets
+```
+
+`init` asks for your domain, brand, provider key and a webmail password, then
+optionally deploys.
+
+**Then finish Email Routing in the dashboard:**
+
+1. Cloudflare → **Email → Email Routing → your domain**
+2. Enable Email Routing (MX → `route1/2/3.mx.cloudflare.net`)
+3. Set the **catch-all** action to **Send to a Worker → `edgepost`**
+4. Open your Worker URL and log in with the password `init` printed.
+
+> Sending needs a verified sender domain at your provider (Resend: add SPF/DKIM
+> DNS records). Receiving works immediately after step 3.
+
+---
+
+## ⚙️ Configuration
+
+All deployment-specific values are env vars — nothing is hard-coded.
+
+| Var | Required | Meaning |
+| :--- | :--- | :--- |
+| `MAIL_DOMAIN` | ✅ | Domain routed to this Worker (`mail.example.com`) |
+| `WEB_PASSWORD` | ✅ | Webmail login password (use a secret) |
+| `MAIL_API_TOKEN` | ✅ | Admin Bearer token for API + token management |
+| `SESSION_SECRET` | ✅ | HMAC key for session cookies |
+| `DEFAULT_FROM` | — | `EdgePost <hello@mail.example.com>` |
+| `MAIL_PROVIDER` | — | `resend` (default) / `brevo` / `mailgun` / `ses` / `smtp2go` |
+| `MAIL_PROVIDER_FALLBACK` | — | Comma-separated fallback chain (server errors only) |
+| `FORWARD_TARGETS` | — | Keep a copy elsewhere, e.g. `you@gmail.com` |
+| `PUBLIC_BASE_URL` | — | Public URL used in notifications |
+| `BRAND_TITLE` / `BRAND_SHORT` | — | UI branding |
+| `MULTI_USER` + `USERS_JSON` | — | Multi-tenant login (`[{"email":..,"password":..,"role":"admin"}]`) |
+| `ENABLE_AGENT_API` | — | `1` (default) enables `/agent/*` |
+| `AGENT_SANITIZE` | — | `1` (default) strips injection bait before LLM use |
+| `AGENT_WEBHOOK_URL` / `AGENT_WEBHOOK_SECRET` | — | Push `mail.received` with HMAC signature |
+| `MAX_ATTACHMENT_BYTES` | — | Override per-attachment cap (12 MB D1 / 25 MB R2) |
+
+Secrets (never in `wrangler.toml`): `RESEND_API_KEY`, `BREVO_API_KEY`,
+`SMTP2GO_API_KEY`, `MAILGUN_API_KEY` + `MAILGUN_DOMAIN`,
+`AWS_ACCESS_KEY_ID` + `AWS_SECRET_ACCESS_KEY` + `AWS_REGION`.
+
+Bindings: `MAIL_DB` (D1, required), `ATTACH_BUCKET` (R2, optional), `AI` (Workers AI, optional).
+
+---
+
+## 🤖 Agent API
+
+```bash
+# 1. create a scoped token (admin)
+curl -X POST https://<worker>/agent/tokens \
+  -H "Authorization: Bearer $MAIL_API_TOKEN" -H "Content-Type: application/json" \
+  -d '{"name":"signup-bot","prefixes":["aws"],"perms":["read","otp","links"]}'
+# → {"token":"ep_ab12cd_9f8e...","prefixes":["aws"],"perms":[...]}
+
+# 2. the bot polls for the code (long-poll up to 25s)
+curl "https://<worker>/agent/otp?prefix=aws&wait_ms=20000" \
+  -H "Authorization: Bearer ep_ab12cd_9f8e..."
+
+# 3. or grabs the one-click login link
+curl "https://<worker>/agent/links?prefix=aws" \
+  -H "Authorization: Bearer ep_ab12cd_9f8e..."
+```
+
+Together with `mcp/`, an agent can do the whole loop: *register → wait for OTP →
+open the verification link → confirm*.
+
+---
+
+## 🔐 Security model
+
+- **Domain ownership = account ownership.** Each self-hoster runs their own
+  Worker with their own Cloudflare account, so there is no multi-tenant blast radius.
+- **Least privilege for agents:** prefix scope + permission set (`read`/`otp`/`links`/`send`/`delete`),
+  hashed storage, per-minute rate limit, instant revocation.
+- **Untrusted input by default:** mail bodies are stripped of invisible/hidden
+  content and flagged for injection before any model sees them.
+- **No credential in logs:** provider keys live in Worker secrets; API tokens are
+  shown once at creation and stored only as SHA-256.
+- **Not a bypass tool:** EdgePost has no CAPTCHA solving, no anti-bot evasion. If a
+  site challenges you, a human steps in.
+
+---
+
+## 🧑‍💻 Development
+
+```
+web/                  # index.html + styles.css + app.js (source of truth)
+worker/src/
+  index.js            # fetch() router + email() inbound pipeline
+  config.js           # env → config (no hard-coded domain/brand)
+  helpers.js          # attachments, .eml export, rules, notifications
+  mail/mime.js        # pure MIME parsing / decoding / link extraction
+  providers/          # resend, brevo, mailgun, ses, smtp2go + fallback chain
+  agent/              # scoped tokens, sanitizer, routes, webhook
+  generated/web.js    # build output (inlined UI) — do not edit
+scripts/build.mjs     # inlines web/ into the Worker
+scripts/init.mjs      # one-command setup wizard
+mcp/server.mjs        # MCP stdio server
+tests/                # 31 tests: MIME fixtures, sanitizer, config, providers
+```
+
+```bash
+npm run build         # inline web/ → worker/src/generated/web.js
+npm run dev           # wrangler dev (local D1)
+npm test              # build + node --test (31 tests)
+npm run deploy        # build + wrangler deploy
+```
+
+---
+
+## 🗺 Roadmap
+
+- [x] **A (this release)** — modular native stack, config-driven deploy, 5 providers,
+      R2 attachments, multi-user, scoped tokens, webhook, MCP, tests
+- [ ] **B** — TypeScript + Hono + React/Tailwind monorepo rewrite (same API)
+- [ ] Conversation view (chat-bubble mail threads)
+- [ ] Realtime private rooms (WebSocket/Durable Objects, no provider quota)
+- [ ] Contact groups, calendar invites, richer search
+
+---
+
+## License
+
+MIT © contributors. Not affiliated with Cloudflare, Resend or any provider.
+
+---
+
+## ✅ Verification status (this release)
+
+| Area | Evidence |
+| :--- | :--- |
+| Unit/integration tests | `npm test` → **31/31 pass** (MIME fixtures, RFC2047/QP/base64, sanitizer, config, provider contract & fallback) |
+| Clean-room reproduction | Ran on a fresh 4 vCPU / 8 GiB box (`git clone` → `node scripts/build.mjs` → `node --test`) → **31/31 pass, 0 npm deps** |
+| Local Worker run | `wrangler dev` real D1: login, inbox schema bootstrap, alias ledger, advanced search, agent token CRUD all 200 |
+| Live Cloudflare deploy | `wrangler deploy` → 329 KiB (75 KiB gzip), Worker live, `/`, `/health`, `/manifest.webmanifest`, `/ui/login` all 200 |
+| Real outbound mail | `POST /agent/send` → Resend accepted, returned message id `01a25704-…` |
+| MCP end-to-end | `initialize` → `tools/list` (5 tools) → `tools/call` over stdio against a live token |
+| Inbound email pipeline | Covered by MIME unit tests; end-to-end catch-all delivery requires pointing your own domain's Email Routing at this Worker (see Quick start step 3) — not exercised against a live domain in this repo |
+
+> UI copy is Chinese-first; `BRAND_TITLE`, `BRAND_SHORT` and `DEFAULT_FROM` are configurable
+> per deployment. Full en/zh i18n lands with the B rewrite.

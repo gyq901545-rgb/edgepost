@@ -1,0 +1,447 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <meta name="theme-color" content="#0f766e" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-title" content="__BRAND_SHORT__" />
+  <link rel="manifest" href="/manifest.webmanifest" />
+  <title>__BRAND_TITLE__</title>
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body>
+
+  <section id="loginView" class="login-wrap hidden">
+    <form id="loginForm" class="login-box">
+      <h1>__BRAND_TITLE__</h1>
+      <p>Cloudflare 边缘全功能私人邮局：12MB 分片附件 · 文件夹/回收站 · 别名停用防骚扰 · 过滤规则 · Telegram 推送 · Markdown · 撤回发送。</p>
+      <div class="field">
+        <label for="pwInput">访问密码</label>
+        <input id="pwInput" class="input" type="password" autocomplete="current-password" placeholder="输入访问密码" required />
+      </div>
+      <button id="loginBtn" class="btn btn-primary btn-full" type="submit">进入云端邮局</button>
+      <div id="loginErr" class="status-msg status-err hidden"></div>
+    </form>
+  </section>
+
+  <div id="appView" class="hidden">
+    <header class="topbar">
+      <div class="topbar-inner">
+        <div class="brand">
+          <h1>__BRAND_TITLE__</h1>
+          <span class="brand-tag">v3.0 全功能 · 12MB附件 · 防追踪 · 2秒轮询</span>
+        </div>
+        <div class="topbar-actions">
+          <button id="topGenAliasBtn" class="btn btn-blue-soft" type="button" title="一键生成并登记新别名">🎲 生成新邮箱</button>
+          <button id="openMgmtBtn" class="btn" type="button" title="管理别名台账、过滤规则、签名与 Telegram 推送">⚙️ 别名/规则/设置</button>
+          <button id="desktopNotifBtn" class="btn" type="button" title="新邮件到达时弹出系统桌面通知">🔔 通知：关</button>
+          <button id="autoRefreshBtn" class="btn btn-toggle-on" type="button">⚡ 2秒刷新</button>
+          <button id="autoTransBtn" class="btn btn-toggle-on" type="button">🌐 自动译</button>
+          <button id="themeBtn" class="btn" type="button" title="切换浅色/深色主题">🌙</button>
+          <button id="shortcutBtn" class="btn" type="button" title="键盘快捷键速查 (?)">?</button>
+          <button id="refreshBtn" class="btn btn-primary" type="button">刷新</button>
+          <button id="logoutBtn" class="btn" type="button">锁定</button>
+        </div>
+      </div>
+    </header>
+
+    <main class="main">
+      <!-- 左侧写邮件面板 -->
+      <section class="card compose-card" id="composeCard" aria-label="写邮件">
+        <div class="card-head">
+          <h2>写邮件（Resend 直发）</h2>
+          <div style="display:flex;align-items:center;gap:6px">
+            <span id="draftSaveHint" style="font-size:0.74rem;color:var(--text-muted)"></span>
+            <button id="saveDraftBtn" class="btn btn-sm" type="button">💾 存草稿</button>
+          </div>
+        </div>
+        <form id="sendForm">
+          <div id="replyBanner" class="reply-banner hidden">
+            <span id="replyBannerText">↩️ 正在回复会话</span>
+            <button id="clearReplyBtn" class="btn btn-sm" type="button">取消关联</button>
+          </div>
+
+          <div class="field">
+            <label for="fromPrefix">发件邮箱前缀（任意自定义）</label>
+            <div class="from-row">
+              <input id="fromPrefix" class="input" type="text" value="dev" pattern="[A-Za-z0-9._+-]+" required />
+              <span class="domain-suffix">@__MAIL_DOMAIN__</span>
+            </div>
+            <div class="preset-chips">
+              <button type="button" class="chip from-chip" data-prefix="dev">dev</button>
+              <button type="button" class="chip from-chip" data-prefix="hi">hi</button>
+              <button type="button" class="chip from-chip" data-prefix="contact">contact</button>
+              <button type="button" class="chip from-chip" data-prefix="support">support</button>
+              <button type="button" class="chip from-chip" data-prefix="admin">admin</button>
+            </div>
+          </div>
+
+          <div class="field">
+            <label for="fromName">发件人显示名（可选）</label>
+            <input id="fromName" class="input" type="text" value="" placeholder="Your Name" />
+          </div>
+
+          <div class="field">
+            <div class="field-label-row">
+              <label for="toInput">收件人（逗号隔开，支持联系人联想）</label>
+              <button id="toggleCcBccBtn" class="link-toggle-btn" type="button">+ CC / BCC</button>
+            </div>
+            <input id="toInput" class="input" type="text" list="contactsDatalist" placeholder="example@domain.com" required />
+          </div>
+
+          <div id="ccBccWrap" class="cc-bcc-grid hidden">
+            <div>
+              <label for="ccInput" style="display:block;font-size:0.77rem;font-weight:600;color:var(--text-muted);margin-bottom:4px">抄送 CC</label>
+              <input id="ccInput" class="input" type="text" list="contactsDatalist" placeholder="cc@domain.com" />
+            </div>
+            <div>
+              <label for="bccInput" style="display:block;font-size:0.77rem;font-weight:600;color:var(--text-muted);margin-bottom:4px">密送 BCC</label>
+              <input id="bccInput" class="input" type="text" list="contactsDatalist" placeholder="bcc@domain.com" />
+            </div>
+          </div>
+
+          <div class="field">
+            <label for="subjectInput">主题</label>
+            <input id="subjectInput" class="input" type="text" placeholder="邮件标题" required />
+          </div>
+
+          <div class="field">
+            <div class="compose-toolbar">
+              <label for="textInput" style="margin:0">正文</label>
+              <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+                <label class="check-label" style="font-weight:500" title="将 **加粗**、[链接](url)、列表、引用转为精美 HTML 发出">
+                  <input id="mdModeChk" type="checkbox" /> Markdown排版
+                </label>
+                <button id="insertSigBtn" class="link-toggle-btn" type="button">+ 插入签名</button>
+                <button id="toggleScheduleBtn" class="link-toggle-btn" type="button">⏰ 定时发送</button>
+              </div>
+            </div>
+            <textarea id="textInput" class="textarea" placeholder="输入邮件正文（勾选 Markdown 支持 **加粗**、[链接](https://...)、列表、> 引用）..." required></textarea>
+          </div>
+
+          <div id="scheduleWrap" class="schedule-row hidden">
+            <span>⏰ 定时发出（未来 30 天内）：</span>
+            <input id="scheduleInput" class="input" type="datetime-local" style="max-width:210px;padding:4px 8px;font-size:0.8rem" />
+            <button id="clearScheduleBtn" class="btn btn-sm" type="button">取消定时</button>
+          </div>
+
+          <div id="composeAttBox" class="compose-att-box">
+            <div class="compose-att-head">
+              <div style="display:flex;align-items:center;gap:7px;flex-wrap:wrap">
+                <button id="pickFilesBtn" class="btn btn-sm" type="button">📎 添加附件</button>
+                <span style="font-size:0.74rem;color:var(--text-muted)">拖拽上传 · 最多10个 · ≤15MB</span>
+              </div>
+              <span id="sendFilesSummary" style="font-size:0.74rem;color:var(--accent);font-weight:600"></span>
+            </div>
+            <input id="sendFilesInput" type="file" multiple class="hidden" />
+            <div id="sendFileList" class="compose-att-list hidden"></div>
+          </div>
+
+          <button id="sendBtn" class="btn btn-primary btn-full" type="submit">发送邮件</button>
+          <div id="undoSendBar" class="undo-bar hidden">
+            <span id="undoSendText">⏳ 邮件将在 5 秒后发出...</span>
+            <div style="display:flex;gap:6px">
+              <button id="undoSendCancelBtn" class="btn btn-sm btn-danger" type="button">↩️ 撤回发送</button>
+              <button id="undoSendNowBtn" class="btn btn-sm btn-primary" type="button">立即发出</button>
+            </div>
+          </div>
+          <div id="sendStatus" class="status-msg hidden"></div>
+        </form>
+        <datalist id="contactsDatalist"></datalist>
+      </section>
+
+      <!-- 右侧邮件箱面板 -->
+      <section class="card inbox-card" aria-label="邮件列表">
+        <div class="inbox-header">
+          <div class="card-head">
+            <div class="folder-tabs" id="folderTabs">
+              <button class="tab-btn active" data-tab="inbox" type="button">收件箱 <span id="unreadBadge" class="unread-pill-count hidden">0</span></button>
+              <button class="tab-btn" data-tab="starred" type="button">⭐ 标星 <span id="cntStarred" class="tab-count hidden">0</span></button>
+              <button class="tab-btn" data-tab="archive" type="button">📥 归档 <span id="cntArchive" class="tab-count hidden">0</span></button>
+              <button class="tab-btn" data-tab="spam" type="button">🚫 垃圾箱 <span id="cntSpam" class="tab-count hidden">0</span></button>
+              <button class="tab-btn" data-tab="trash" type="button">🗑️ 回收站 <span id="cntTrash" class="tab-count hidden">0</span></button>
+              <button class="tab-btn" data-tab="sent" type="button">已发送</button>
+              <button class="tab-btn" data-tab="drafts" type="button">📝 草稿 <span id="cntDrafts" class="tab-count hidden">0</span></button>
+            </div>
+            <span id="listCount" style="font-size:0.79rem;color:var(--text-muted)"></span>
+          </div>
+
+          <div id="inboxControls">
+            <div class="alias-bar">
+              <input id="aliasNoteInput" class="input" type="text" placeholder="站点/备注(如 aws)" maxlength="24" />
+              <button id="genAliasBtn" class="btn btn-sm btn-primary" type="button">🎲 生成并入账</button>
+              <span id="aliasResultWrap" class="alias-result hidden">
+                <span id="aliasAddrText" class="alias-addr" title="点击复制"></span>
+                <button id="watchAliasBtn" class="btn btn-sm" type="button">只看此号</button>
+              </span>
+            </div>
+
+            <div class="filter-row">
+              <input id="searchInput" class="input" type="text" placeholder="🔍 搜索（支持 from:xxx to:xxx has:attachment is:unread label:账单 before:2026-12-31）" />
+              <button id="searchBtn" class="btn btn-primary" type="button">搜索</button>
+              <button id="clearSearchBtn" class="btn hidden" type="button">清除</button>
+            </div>
+
+            <div class="quick-filters">
+              <button id="unreadOnlyBtn" class="chip" type="button">只看未读</button>
+              <button id="hasAttOnlyBtn" class="chip" type="button">📎 仅含附件</button>
+              <button id="groupedToggleBtn" class="chip" type="button">💬 会话折叠</button>
+              <span id="labelChipsWrap" style="display:inline-flex;gap:5px;flex-wrap:wrap"></span>
+            </div>
+
+            <div class="batch-bar">
+              <div class="batch-left">
+                <label class="check-label"><input id="selectAllChk" type="checkbox" /> 全选</label>
+                <span id="selCountText" style="color:var(--text-muted)">已选 0</span>
+                <button id="batchReadBtn" class="btn btn-sm" type="button" disabled>已读</button>
+                <button id="batchStarBtn" class="btn btn-sm" type="button" disabled>⭐ 标星</button>
+                <button id="batchArchiveBtn" class="btn btn-sm" type="button" disabled>📥 归档</button>
+                <button id="batchLabelBtn" class="btn btn-sm" type="button" disabled>🏷️ 标签</button>
+                <button id="batchRestoreBtn" class="btn btn-sm btn-primary hidden" type="button" disabled>♻️ 还原</button>
+                <button id="batchDelBtn" class="btn btn-sm btn-danger" type="button" disabled>🗑️ 删入回收站</button>
+              </div>
+              <div class="batch-right">
+                <button id="markAllReadBtn" class="btn btn-sm" type="button">全部已读</button>
+                <button id="emptyTrashBtn" class="btn btn-sm btn-danger hidden" type="button">🔥 清空回收站</button>
+                <button id="cleanOldBtn" class="btn btn-sm btn-danger" type="button">清30天前</button>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="mail-scroll" id="mailScroll">
+          <div id="mailList" class="mail-list">
+            <div class="empty-state">加载中...</div>
+          </div>
+          <div id="loadMoreWrap" class="load-more-wrap hidden">
+            <button id="loadMoreBtn" class="btn" type="button">加载更多</button>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- 邮件详情弹窗（收件） -->
+  <div id="detailModal" class="modal-bg hidden" role="dialog" aria-modal="true">
+    <div class="modal-card">
+      <div class="card-head" style="margin-bottom:4px">
+        <h2 id="mSubject" style="word-break:break-word">邮件详情</h2>
+        <div style="display:flex;gap:6px;flex-wrap:wrap">
+          <a id="mEmlBtn" class="btn btn-sm" href="#" download>⬇ 导出.eml</a>
+          <button id="mClose" class="btn btn-sm" type="button">关闭</button>
+        </div>
+      </div>
+      <div id="mMeta" class="modal-meta"></div>
+      <div id="mAuthStrip" class="auth-strip hidden"></div>
+      <div id="mLabelEditor" class="label-editor-row">
+        <span style="font-size:0.78rem;color:var(--text-muted);font-weight:600">🏷️ 标签：</span>
+        <span id="mLabelsList" style="display:inline-flex;gap:5px;flex-wrap:wrap"></span>
+        <input id="mNewLabelInput" class="input" type="text" placeholder="+ 新增标签回车" style="max-width:130px;padding:3px 8px;font-size:0.77rem" maxlength="24" />
+      </div>
+      <details id="mThreadWrap" class="thread-box hidden" open>
+        <summary id="mThreadSummary">💬 同会话往来记录</summary>
+        <div id="mThreadList" class="thread-list"></div>
+      </details>
+      <div id="mOtpWrap" class="otp-bar hidden" style="margin-bottom:9px"></div>
+      <div id="mActionLinks" class="action-links-box hidden"></div>
+      <div id="mAttachWrap" class="attach-section hidden"></div>
+
+      <div class="view-bar">
+        <div style="display:flex;align-items:center;gap:7px;flex-wrap:wrap">
+          <div class="folder-tabs" id="viewTabs">
+            <button id="vHtmlBtn" class="tab-btn active" type="button">HTML 原样视图</button>
+            <button id="vTextBtn" class="tab-btn" type="button">纯文本视图</button>
+          </div>
+          <div class="folder-tabs" id="langTabs">
+            <button id="lZhBtn" class="tab-btn" type="button">🌐 译文</button>
+            <button id="lOrigBtn" class="tab-btn active" type="button">原文</button>
+          </div>
+          <span id="transStatus" style="font-size:0.77rem;color:var(--accent);font-weight:600"></span>
+        </div>
+        <span id="vHint" style="font-size:0.75rem;color:var(--text-muted)">沙箱安全渲染 · 默认拦截追踪图</span>
+      </div>
+
+      <div id="remoteImgBanner" class="privacy-banner hidden">
+        <span id="remoteImgText">🛡️ 已拦截远程图片与追踪像素</span>
+        <button id="toggleRemoteImgBtn" class="btn btn-sm btn-primary" type="button">加载远程图片</button>
+      </div>
+      <iframe id="mHtmlFrame" class="mail-iframe hidden" sandbox="allow-popups allow-popups-to-escape-sandbox" referrerpolicy="no-referrer"></iframe>
+      <div id="mBody" class="modal-body hidden"></div>
+
+      <details id="mAllLinksWrap" class="all-links-details hidden">
+        <summary id="mAllLinksSummary">查看全部链接</summary>
+        <ul id="mAllLinksList" class="all-links-list"></ul>
+      </details>
+      <details id="mRawHeadersWrap" class="all-links-details hidden">
+        <summary>查看原始安全邮件头（SPF / DKIM / Message-ID）</summary>
+        <pre id="mRawHeadersPre" class="raw-headers-pre"></pre>
+      </details>
+
+      <div class="modal-actions">
+        <div style="display:flex;gap:6px;flex-wrap:wrap">
+          <button id="mReply" class="btn btn-primary btn-sm" type="button">↩️ 回复</button>
+          <button id="mForward" class="btn btn-blue-soft btn-sm" type="button">↪️ 转发(含附件)</button>
+          <button id="mStarBtn" class="btn btn-sm" type="button">☆ 标星</button>
+          <button id="mArchiveBtn" class="btn btn-sm" type="button">📥 归档</button>
+          <button id="mMarkUnread" class="btn btn-sm" type="button">标未读</button>
+          <button id="mBlockSender" class="btn btn-sm btn-danger" type="button">🚫 屏蔽发件人</button>
+        </div>
+        <div style="display:flex;gap:6px;flex-wrap:wrap">
+          <button id="mRestoreBtn" class="btn btn-primary btn-sm hidden" type="button">♻️ 移回收件箱</button>
+          <button id="mDelete" class="btn btn-danger btn-sm" type="button">🗑️ 移入回收站</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- 已发送邮件详情弹窗 -->
+  <div id="sentDetailModal" class="modal-bg hidden" role="dialog" aria-modal="true">
+    <div class="modal-card">
+      <div class="card-head" style="margin-bottom:4px">
+        <h2 id="smSubject">已发送邮件详情</h2>
+        <button id="smClose" class="btn btn-sm" type="button">关闭</button>
+      </div>
+      <div id="smMeta" class="modal-meta"></div>
+      <div id="smAttachWrap" class="attach-section hidden"></div>
+      <iframe id="smHtmlFrame" class="mail-iframe hidden" sandbox="allow-popups allow-popups-to-escape-sandbox" referrerpolicy="no-referrer"></iframe>
+      <div id="smBody" class="modal-body"></div>
+      <div class="modal-actions">
+        <button id="smForwardBtn" class="btn btn-primary btn-sm" type="button">↪️ 以此内容重新发送 / 转发</button>
+        <button id="smClose2" class="btn btn-sm" type="button">关闭</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 别名台账 / 过滤规则 / 设置中心弹窗 -->
+  <div id="mgmtModal" class="modal-bg hidden" role="dialog" aria-modal="true">
+    <div class="modal-card">
+      <div class="card-head">
+        <div class="folder-tabs" id="mgmtTabs">
+          <button class="tab-btn active" data-mtab="aliases" type="button">🎲 别名台账与防骚扰</button>
+          <button class="tab-btn" data-mtab="rules" type="button">🧩 自动过滤规则</button>
+          <button class="tab-btn" data-mtab="settings" type="button">🔔 推送与偏好设置</button>
+        </div>
+        <button id="mgmtClose" class="btn btn-sm" type="button">关闭</button>
+      </div>
+
+      <!-- 别名管理 -->
+      <div id="mgmtPaneAliases">
+        <p style="margin:0 0 8px;font-size:0.82rem;color:var(--text-muted)">记录每个随机前缀用于哪家网站；若某别名遭泄露收垃圾广告，一键「停用屏蔽」即可静默拦截且不转发。</p>
+        <div style="display:flex;gap:7px;flex-wrap:wrap">
+          <input id="newAliasAddr" class="input" type="text" placeholder="前缀或完整邮箱（如 shop-8k2）" style="flex:1;min-width:160px" />
+          <input id="newAliasNote" class="input" type="text" placeholder="站点备注（如 某电商注册）" style="flex:1;min-width:140px" />
+          <button id="addAliasBtn" class="btn btn-primary" type="button">登记别名</button>
+        </div>
+        <div id="aliasMgmtList" class="mgmt-list"><div class="empty-state">加载中...</div></div>
+      </div>
+
+      <!-- 过滤规则 -->
+      <div id="mgmtPaneRules" class="hidden">
+        <p style="margin:0 0 8px;font-size:0.82rem;color:var(--text-muted)">新邮件入站时自动按顺序匹配（支持通配符 <code>*</code>，如 <code>*@marketing.com</code> 或 <code>bill-*</code>）。</p>
+        <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:7px;margin-bottom:8px">
+          <select id="ruleField" class="select">
+            <option value="sender">发件人包含</option>
+            <option value="recipient">收件别名包含</option>
+            <option value="subject">主题包含</option>
+            <option value="any">全文/任意字段</option>
+          </select>
+          <input id="ruleValue" class="input" type="text" placeholder="关键词或通配符 *" />
+          <select id="ruleAction" class="select">
+            <option value="label">自动打标签</option>
+            <option value="archive">自动归档</option>
+            <option value="star">自动标星</option>
+            <option value="spam">移入垃圾箱(不转发)</option>
+            <option value="trash">直接进回收站</option>
+            <option value="skip_forward">仅入库不转发</option>
+          </select>
+          <input id="ruleActionVal" class="input" type="text" placeholder="标签名（打标签时填）" />
+        </div>
+        <button id="addRuleBtn" class="btn btn-primary btn-sm" type="button">+ 添加自动规则</button>
+        <div id="rulesMgmtList" class="mgmt-list"><div class="empty-state">加载中...</div></div>
+      </div>
+
+      <!-- 设置与推送 -->
+      <div id="mgmtPaneSettings" class="hidden">
+        <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px">
+          <div class="field">
+            <label for="setFromPrefix">默认发件前缀</label>
+            <input id="setFromPrefix" class="input" type="text" placeholder="dev" />
+          </div>
+          <div class="field">
+            <label for="setFromName">默认发件显示名</label>
+            <input id="setFromName" class="input" type="text" placeholder="Your Name" />
+          </div>
+        </div>
+        <div class="field">
+          <label for="setUndoSec">发信撤回缓冲时长（秒，0 表示立即发出）</label>
+          <select id="setUndoSec" class="select" style="max-width:180px">
+            <option value="0">0 秒（立即发送）</option>
+            <option value="3">3 秒</option>
+            <option value="5">5 秒（推荐）</option>
+            <option value="10">10 秒</option>
+          </select>
+        </div>
+        <div class="field">
+          <label for="setSignature">默认邮件签名（发信可一键插入）</label>
+          <textarea id="setSignature" class="textarea" style="min-height:72px" placeholder="-- &#10;Best regards,&#10;Your Name"></textarea>
+        </div>
+        <hr style="border:none;border-top:1px solid var(--border);margin:12px 0" />
+        <h3 style="margin:0 0 8px;font-size:0.9rem">📡 离页实时推送（锁屏收验证码）</h3>
+        <div class="field">
+          <label class="check-label"><input id="setTgEnabled" type="checkbox" /> 启用 Telegram Bot 实时推送</label>
+        </div>
+        <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px">
+          <div class="field">
+            <label for="setTgToken">Telegram Bot Token <span id="tgTokenHint" style="color:var(--accent)"></span></label>
+            <input id="setTgToken" class="input" type="password" placeholder="留空保持不变，填新值覆盖" />
+          </div>
+          <div class="field">
+            <label for="setTgChat">Telegram Chat ID</label>
+            <input id="setTgChat" class="input" type="text" placeholder="如 123456789" />
+          </div>
+        </div>
+        <div class="field">
+          <label class="check-label"><input id="setWhEnabled" type="checkbox" /> 启用自定义 Webhook 推送（飞书 / 钉钉 / Bark / ntfy）</label>
+        </div>
+        <div class="field">
+          <label for="setWhUrl">Webhook URL <span id="whUrlHint" style="color:var(--accent)"></span></label>
+          <input id="setWhUrl" class="input" type="text" placeholder="https://...（留空保持不变）" />
+        </div>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:8px">
+          <button id="saveSettingsBtn" class="btn btn-primary" type="button">💾 保存设置</button>
+          <button id="testNotifyBtn" class="btn btn-blue-soft" type="button">🚀 发送测试推送</button>
+        </div>
+        <div id="settingsStatus" class="status-msg hidden"></div>
+      </div>
+    </div>
+  </div>
+
+  <!-- 快捷键速查弹窗 -->
+  <div id="shortcutModal" class="modal-bg hidden" role="dialog" aria-modal="true">
+    <div class="modal-card" style="max-width:560px">
+      <div class="card-head">
+        <h2>⌨️ 键盘快捷键（类似 Gmail）</h2>
+        <button id="shortcutClose" class="btn btn-sm" type="button">关闭</button>
+      </div>
+      <div class="shortcut-grid">
+        <div class="shortcut-item"><span>聚焦搜索框</span><span class="kbd">/</span></div>
+        <div class="shortcut-item"><span>开始写新邮件</span><span class="kbd">c</span></div>
+        <div class="shortcut-item"><span>下一封 / 上一封</span><span><span class="kbd">j</span> / <span class="kbd">k</span></span></div>
+        <div class="shortcut-item"><span>打开当前选中邮件</span><span class="kbd">Enter</span></div>
+        <div class="shortcut-item"><span>回复当前邮件</span><span class="kbd">r</span></div>
+        <div class="shortcut-item"><span>转发当前邮件</span><span class="kbd">f</span></div>
+        <div class="shortcut-item"><span>标星 / 取消标星</span><span class="kbd">s</span></div>
+        <div class="shortcut-item"><span>归档当前邮件</span><span class="kbd">e</span></div>
+        <div class="shortcut-item"><span>移入回收站</span><span class="kbd">#</span></div>
+        <div class="shortcut-item"><span>关闭弹窗</span><span class="kbd">Esc</span></div>
+      </div>
+    </div>
+  </div>
+
+  <div id="toast" class="toast hidden"></div>
+
+  <script>window.__EDGEPOST__ = __EP_CONFIG__;</script>
+  <script src="./app.js"></script>
+</body>
+</html>

@@ -1,0 +1,47 @@
+# ─── Copy this file to wrangler.toml and replace the placeholders ───
+# Or simply run:  npm run init      (creates D1, R2, migrations, wrangler.toml)
+
+name = "edgepost"
+main = "worker/src/index.js"
+compatibility_date = "2026-12-01"
+
+[[d1_databases]]
+binding = "MAIL_DB"
+database_name = "edgepost"
+database_id = "<your-d1-database-id>"
+
+# Optional: 25MB attachments stored in R2 (free tier: 10GB + zero egress).
+# [[r2_buckets]]
+# binding = "ATTACH_BUCKET"
+# bucket_name = "edgepost-attachments"
+
+# Optional: Workers AI for auto-translation to Chinese.
+# [ai]
+# binding = "AI"
+
+[vars]
+# Required ──────────────────────────────────────────────────────────────
+MAIL_DOMAIN = "mail.example.com"          # the domain whose Email Routing points here
+WEB_PASSWORD = "change-me"                 # webmail login password
+MAIL_API_TOKEN = "change-me-too"           # Bearer token for API / MCP access
+SESSION_SECRET = "random-32-bytes"         # cookie signing secret
+DEFAULT_FROM = "EdgePost <hello@mail.example.com>"
+
+# Outbound provider (resend | brevo | mailgun | ses | smtp2go) ────────────
+MAIL_PROVIDER = "resend"
+# MAIL_PROVIDER_FALLBACK = "brevo"
+
+# Optional ───────────────────────────────────────────────────────────────
+# FORWARD_TARGETS = "you@gmail.com"        # keep a copy in another mailbox
+# PUBLIC_BASE_URL = "https://mail.example.com"
+# BRAND_TITLE = "My Mail"
+# BRAND_SHORT = "MyMail"
+# ENABLE_TRANSLATE = "1"
+# MULTI_USER = "0"
+# ENABLE_AGENT_API = "1"
+# AGENT_WEBHOOK_URL = "https://example.com/edgepost-hook"
+
+# Secrets (prefer `wrangler secret put` instead of plaintext vars):
+#   RESEND_API_KEY / BREVO_API_KEY / SMTP2GO_API_KEY
+#   MAILGUN_API_KEY + MAILGUN_DOMAIN
+#   AWS_ACCESS_KEY_ID + AWS_SECRET_ACCESS_KEY + AWS_REGION

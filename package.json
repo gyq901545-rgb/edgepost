@@ -1,0 +1,23 @@
+{
+  "name": "edgepost",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Edge-native personal mail domain on Cloudflare + AI agent mailbox API (MCP ready)",
+  "license": "MIT",
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "dev": "npm run build && wrangler dev",
+    "deploy": "npm run build && wrangler deploy",
+    "init": "node scripts/init.mjs",
+    "migrate": "node scripts/migrate.mjs",
+    "test": "npm run build && node --test tests/*.test.mjs",
+    "check": "node --check worker/src/index.js && node --check worker/src/helpers.js && node --check worker/src/config.js"
+  },
+  "devDependencies": {
+    "wrangler": "^4.0.0"
+  },
+  "engines": {
+    "node": ">=20"
+  }
+}

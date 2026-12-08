@@ -1,0 +1,81 @@
+/** Build a standards-compliant raw MIME message (used by Amazon SES SendRawEmail). */
+import { encodeHeaderValue } from "./common.js";
+
+const CRLF = "\r\n";
+
+function wrap76(b64) {
+  const s = String(b64 || "");
+  const out = [];
+  for (let i = 0; i < s.length; i += 76) out.push(s.slice(i, i + 76));
+  return out.join(CRLF);
+}
+
+function b64Utf8(text) {
+  const bytes = new TextEncoder().encode(String(text || ""));
+  let bin = "";
+  for (const b of bytes) bin += String.fromCharCode(b);
+  return btoa(bin);
+}
+
+function encodeParamFilename(name) {
+  // RFC 2231 for non-ASCII filenames, plain quoting otherwise
+  // eslint-disable-next-line no-control-regex
+  if (!/[^\x00-\x7F]/.test(name)) return `filename="${name.replace(/"/g, "")}"`;
+  return `filename*=UTF-8''${encodeURIComponent(name)}`;
+}
+
+export function buildRawMime(msg) {
+  const boundaryMixed = `edgepost-mixed-${crypto.randomUUID()}`;
+  const boundaryAlt = `edgepost-alt-${crypto.randomUUID()}`;
+  const headers = msg.headers || {};
+  const date = new Date(msg.date || Date.now()).toUTCString();
+
+  const lines = [];
+  lines.push(`From: ${msg.from}`);
+  lines.push(`To: ${msg.to.join(", ")}`);
+  if (msg.cc?.length) lines.push(`Cc: ${msg.cc.join(", ")}`);
+  lines.push(`Subject: ${encodeHeaderValue(msg.subject)}`);
+  lines.push(`Date: ${date}`);
+  if (msg.messageId) lines.push(`Message-ID: ${msg.messageId}`);
+  if (headers["In-Reply-To"]) lines.push(`In-Reply-To: ${headers["In-Reply-To"]}`);
+  if (headers["References"]) lines.push(`References: ${headers["References"]}`);
+  if (msg.replyTo) lines.push(`Reply-To: ${msg.replyTo}`);
+  for (const [k, v] of Object.entries(headers)) {
+    if (["In-Reply-To", "References", "Reply-To"].includes(k)) continue;
+    lines.push(`${k}: ${encodeHeaderValue(v)}`);
+  }
+  lines.push("MIME-Version: 1.0");
+  lines.push(`Content-Type: multipart/mixed; boundary="${boundaryMixed}"`);
+  lines.push("");
+  lines.push(`--${boundaryMixed}`);
+  lines.push(`Content-Type: multipart/alternative; boundary="${boundaryAlt}"`);
+  lines.push("");
+  lines.push(`--${boundaryAlt}`);
+  lines.push("Content-Type: text/plain; charset=UTF-8");
+  lines.push("Content-Transfer-Encoding: base64");
+  lines.push("");
+  lines.push(wrap76(b64Utf8(msg.text || "")));
+  lines.push("");
+  lines.push(`--${boundaryAlt}`);
+  lines.push("Content-Type: text/html; charset=UTF-8");
+  lines.push("Content-Transfer-Encoding: base64");
+  lines.push("");
+  lines.push(wrap76(b64Utf8(msg.html || msg.text || "")));
+  lines.push("");
+  lines.push(`--${boundaryAlt}--`);
+
+  for (const a of msg.attachments || []) {
+    lines.push("");
+    lines.push(`--${boundaryMixed}`);
+    lines.push(`Content-Type: ${a.content_type || "application/octet-stream"}; name="${a.filename.replace(/"/g, "")}"`);
+    lines.push(`Content-Disposition: attachment; ${encodeParamFilename(a.filename)}`);
+    lines.push("Content-Transfer-Encoding: base64");
+    lines.push("");
+    lines.push(wrap76(a.content));
+  }
+  lines.push("");
+  lines.push(`--${boundaryMixed}--`);
+  lines.push("");
+
+  return lines.join(CRLF);
+}

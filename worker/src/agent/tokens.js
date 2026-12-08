@@ -1,0 +1,150 @@
+/**
+ * Scoped agent tokens.
+ *
+ * A token looks like `ep_<keyId>_<secret>` and is stored as SHA-256(hash) only.
+ * Each token carries a prefix scope (which aliases it may read) and a permission
+ * set, so a "signup bot" can never read the human's private mailbox.
+ */
+
+const encoder = new TextEncoder();
+
+async function sha256Hex(text) {
+  const buf = await crypto.subtle.digest("SHA-256", encoder.encode(text));
+  return [...new Uint8Array(buf)].map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+function randomHex(bytes) {
+  const arr = new Uint8Array(bytes);
+  crypto.getRandomValues(arr);
+  return [...arr].map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+export const ALL_PERMS = ["read", "otp", "links", "send", "delete"];
+
+export async function ensureAgentSchema(db) {
+  await db.batch([
+    db.prepare(`CREATE TABLE IF NOT EXISTS agent_tokens (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      name TEXT NOT NULL DEFAULT '',
+      key_id TEXT NOT NULL UNIQUE,
+      token_hash TEXT NOT NULL,
+      prefixes_json TEXT NOT NULL DEFAULT '[]',
+      perms_json TEXT NOT NULL DEFAULT '["read","otp","links"]',
+      created_at INTEGER NOT NULL,
+      last_used_at INTEGER NOT NULL DEFAULT 0,
+      revoked_at INTEGER NOT NULL DEFAULT 0,
+      request_count INTEGER NOT NULL DEFAULT 0
+    )`),
+    db.prepare(`CREATE TABLE IF NOT EXISTS agent_usage (
+      token_id INTEGER NOT NULL,
+      minute INTEGER NOT NULL,
+      count INTEGER NOT NULL DEFAULT 0,
+      PRIMARY KEY (token_id, minute)
+    )`),
+  ]);
+}
+
+export async function createToken(db, { name, prefixes, perms } = {}) {
+  await ensureAgentSchema(db);
+  const keyId = randomHex(6);
+  const secret = randomHex(24);
+  const token = `ep_${keyId}_${secret}`;
+  const scope = Array.isArray(prefixes) && prefixes.length ? prefixes.map((p) => String(p).toLowerCase()) : ["*"];
+  const allowed = Array.isArray(perms) && perms.length ? perms.filter((p) => ALL_PERMS.includes(p)) : ["read", "otp", "links"];
+  await db
+    .prepare(
+      `INSERT INTO agent_tokens (name, key_id, token_hash, prefixes_json, perms_json, created_at)
+       VALUES (?, ?, ?, ?, ?, ?)`
+    )
+    .bind(String(name || "").slice(0, 80), keyId, await sha256Hex(token), JSON.stringify(scope), JSON.stringify(allowed), Date.now())
+    .run();
+  return { token, keyId, prefixes: scope, perms: allowed };
+}
+
+export async function listTokens(db) {
+  await ensureAgentSchema(db);
+  const res = await db
+    .prepare(`SELECT id, name, key_id, prefixes_json, perms_json, created_at, last_used_at, revoked_at, request_count FROM agent_tokens ORDER BY id DESC LIMIT 100`)
+    .all();
+  return (res.results || []).map((r) => ({
+    id: r.id,
+    name: r.name,
+    key_id: r.key_id,
+    prefixes: safeJson(r.prefixes_json, []),
+    perms: safeJson(r.perms_json, []),
+    created_at: r.created_at,
+    last_used_at: r.last_used_at,
+    revoked: Boolean(r.revoked_at),
+    request_count: r.request_count,
+  }));
+}
+
+export async function revokeToken(db, idOrKeyId) {
+  await ensureAgentSchema(db);
+  const raw = String(idOrKeyId || "").trim();
+  if (!raw) return 0;
+  const res = await db
+    .prepare(`UPDATE agent_tokens SET revoked_at = ? WHERE (id = ? OR key_id = ?) AND revoked_at = 0`)
+    .bind(Date.now(), Number(raw) || 0, raw)
+    .run();
+  return Number(res.meta?.changes || 0);
+}
+
+export async function verifyToken(db, request, { rateLimitPerMin = 60 } = {}) {
+  const auth = request.headers.get("Authorization") || "";
+  if (!auth.startsWith("Bearer ")) return { ok: false, status: 401, error: "missing bearer token" };
+  const token = auth.slice(7).trim();
+  if (!token.startsWith("ep_")) return { ok: false, status: 401, error: "not an agent token" };
+
+  await ensureAgentSchema(db);
+  const hash = await sha256Hex(token);
+  const row = await db
+    .prepare(`SELECT id, name, prefixes_json, perms_json, revoked_at FROM agent_tokens WHERE token_hash = ?`)
+    .bind(hash)
+    .first();
+  if (!row || row.revoked_at) return { ok: false, status: 401, error: "invalid or revoked token" };
+
+  const minute = Math.floor(Date.now() / 60000);
+  await db
+    .prepare(
+      `INSERT INTO agent_usage (token_id, minute, count) VALUES (?, ?, 1)
+       ON CONFLICT(token_id, minute) DO UPDATE SET count = count + 1`
+    )
+    .bind(row.id, minute)
+    .run();
+  const usage = await db.prepare(`SELECT count FROM agent_usage WHERE token_id = ? AND minute = ?`).bind(row.id, minute).first();
+  const used = Number(usage?.count || 0);
+  if (used > rateLimitPerMin) {
+    return { ok: false, status: 429, error: `rate limit exceeded (${rateLimitPerMin}/min)`, tokenId: row.id };
+  }
+
+  await db.prepare(`UPDATE agent_tokens SET last_used_at = ?, request_count = request_count + 1 WHERE id = ?`).bind(Date.now(), row.id).run();
+  await db.prepare(`DELETE FROM agent_usage WHERE minute < ?`).bind(minute - 10).run();
+
+  return {
+    ok: true,
+    tokenId: row.id,
+    name: row.name,
+    prefixes: safeJson(row.prefixes_json, ["*"]),
+    perms: safeJson(row.perms_json, []),
+  };
+}
+
+export function canReadPrefix(identity, recipient) {
+  const addr = String(recipient || "").toLowerCase();
+  const local = addr.includes("@") ? addr.split("@")[0] : addr;
+  return (identity.prefixes || ["*"]).some((p) => p === "*" || local === p || local.startsWith(`${p}-`) || local.startsWith(`${p}+`));
+}
+
+export function hasPerm(identity, perm) {
+  return Array.isArray(identity.perms) && identity.perms.includes(perm);
+}
+
+function safeJson(raw, fallback) {
+  try {
+    const v = JSON.parse(raw);
+    return Array.isArray(v) ? v : fallback;
+  } catch {
+    return fallback;
+  }
+}
