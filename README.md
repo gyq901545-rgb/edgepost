@@ -6,6 +6,7 @@
 
 No server, no port 25, no IMAP. One Worker, one D1 database, MIT licensed.
 
+[![CI](https://github.com/gyq901545-rgb/edgepost/actions/workflows/ci.yml/badge.svg)](https://github.com/gyq901545-rgb/edgepost/actions/workflows/ci.yml)
 [![Deploy to Cloudflare](https://img.shields.io/badge/deploy-Cloudflare%20Workers-f38020?style=flat-square)](https://workers.cloudflare.com/)
 [![License](https://img.shields.io/badge/license-MIT-blue?style=flat-square)](./LICENSE)
 [![Tests](https://img.shields.io/badge/tests-67%20passing-brightgreen?style=flat-square)](#-development)
@@ -220,14 +221,15 @@ scripts/build.mjs     # inlines web/ into the Worker
 scripts/init.mjs      # interactive + --yes non-interactive setup wizard
 scripts/provision.mjs # zero-click Cloudflare Email Routing / DNS / Resend / Custom Domain API
 mcp/server.mjs        # MCP stdio server
-tests/                # 51 tests: MIME/GBK/CID, sanitizer, Cron purge, provisioner, providers, SQLite Agent/Multi-user/R2
+tests/                # 67 tests: MIME/GBK/CID, sanitizer, Cron purge, doctor/provisioner, providers, Remote MCP, idempotent send, 304 sync, webhooks, multi-user/R2
 ```
 
 ```bash
 npm run build         # inline web/ → worker/src/generated/web.js
 npm run dev           # wrangler dev (local D1)
+npm run check         # node --check across scripts & worker modules
 npm run typecheck     # tsc --noEmit (JSDoc static type check)
-npm test              # build + node --test (51 tests)
+npm test              # build + node --test (67 tests)
 npm run provision     # standalone Cloudflare DNS + Email Routing + Resend provisioner (--dry-run supported)
 npm run deploy        # build + wrangler deploy
 ```
