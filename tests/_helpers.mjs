@@ -34,6 +34,7 @@ export function createMockD1() {
           },
         };
       },
+      _sql: sql,
       _execSync() {
         const stmt = sqlite.prepare(sql);
         const info = stmt.run(...params);
@@ -55,7 +56,11 @@ export function createMockD1() {
     async batch(stmts) {
       const out = [];
       for (const s of stmts) {
-        out.push(await s.run());
+        if (/^\s*(SELECT|PRAGMA|WITH)\b/i.test(String(s._sql || ""))) {
+          out.push(await s.all());
+        } else {
+          out.push(await s.run());
+        }
       }
       return out;
     },

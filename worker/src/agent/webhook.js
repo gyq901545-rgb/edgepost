@@ -5,7 +5,7 @@
  * a VPS bot, your own scheduler) can be woken immediately instead of polling.
  * Payload is signed with HMAC-SHA256 in `X-EdgePost-Signature: sha256=<hex>`.
  */
-import { sanitizeForLLM } from "./sanitize.js";
+import { sanitizeForLLMAsync } from "./sanitize.js";
 
 const enc = new TextEncoder();
 
@@ -20,7 +20,7 @@ export async function dispatchAgentWebhook(cfg, mail) {
   if (!url) return { ok: false, skipped: true };
 
   const clean = cfg.agent.sanitizeForLLM
-    ? sanitizeForLLM({ subject: mail.subject, text: mail.text_body || "", html: mail.html_body || "" })
+    ? await sanitizeForLLMAsync({ subject: mail.subject, text: mail.text_body || "", html: mail.html_body || "" })
     : { text: String(mail.text_body || ""), flags: [], safe: true };
 
   const payload = {

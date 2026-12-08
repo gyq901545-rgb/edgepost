@@ -21,11 +21,26 @@ function randomHex(bytes) {
 
 export const ALL_PERMS = ["read", "otp", "links", "send", "delete"];
 
+/** @type {WeakSet<object>} */
+const _agentSchemaReady = new WeakSet();
+
+/**
+ * Escape SQLite LIKE wildcards (`\`, `%`, `_`) so literal prefixes cannot match unintended addresses.
+ * Always pair with `ESCAPE '\\'`.
+ * @param {string} str
+ * @returns {string}
+ */
+export function escapeSqlLike(str) {
+  return String(str || "").replace(/[\\%_]/g, "\\$&");
+}
+
 /**
  * Ensure agent token and rate-limit tables exist (including additive migrations).
+ * Cached per D1 handle in a WeakSet so warm Worker isolates skip DDL round-trips.
  * @param {import("../types.js").D1Database} db
  */
 export async function ensureAgentSchema(db) {
+  if (_agentSchemaReady.has(db)) return;
   await db.batch([
     db.prepare(`CREATE TABLE IF NOT EXISTS agent_tokens (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -52,6 +67,7 @@ export async function ensureAgentSchema(db) {
   } catch {
     // Column already exists
   }
+  _agentSchemaReady.add(db);
 }
 
 /**
@@ -141,13 +157,50 @@ export async function revokeToken(db, idOrKeyId) {
 }
 
 /**
+ * Atomically charge `units` against a token's per-minute rate limit in a single D1 batch.
+ * Only updates `agent_tokens.request_count` / `last_used_at` when within quota.
+ * Stale `agent_usage` buckets are pruned by the scheduled maintenance Cron (`db/maintenance.js`).
+ * @param {import("../types.js").D1Database} db
+ * @param {number} tokenId
+ * @param {number} units
+ * @param {number} rateLimitPerMin
+ * @param {number} [nowMs=Date.now()]
+ * @returns {Promise<{ ok: boolean, used: number, limit: number }>}
+ */
+export async function consumeTokenQuota(db, tokenId, units = 1, rateLimitPerMin = 60, nowMs = Date.now()) {
+  const cost = Math.max(1, Math.min(Math.trunc(Number(units) || 1), 100));
+  const limit = Math.max(1, Math.trunc(Number(rateLimitPerMin) || 60));
+  const minute = Math.floor(nowMs / 60000);
+  const batchRes = await db.batch([
+    db
+      .prepare(
+        `INSERT INTO agent_usage (token_id, minute, count) VALUES (?, ?, ?)
+         ON CONFLICT(token_id, minute) DO UPDATE SET count = count + excluded.count`
+      )
+      .bind(tokenId, minute, cost),
+    db.prepare(`SELECT count FROM agent_usage WHERE token_id = ? AND minute = ?`).bind(tokenId, minute),
+    db
+      .prepare(
+        `UPDATE agent_tokens
+         SET last_used_at = ?, request_count = request_count + ?
+         WHERE id = ?
+           AND COALESCE((SELECT count FROM agent_usage WHERE token_id = ? AND minute = ?), 0) <= ?`
+      )
+      .bind(nowMs, cost, tokenId, tokenId, minute, limit),
+  ]);
+  const used = Number(batchRes?.[1]?.results?.[0]?.count || 0);
+  return { ok: used <= limit, used, limit };
+}
+
+/**
  * Verify a scoped agent Bearer token and enforce expiry + per-minute rate limit.
+ * Warm requests require only 2 D1 round-trips (token lookup + batched quota/stats update).
  * @param {import("../types.js").D1Database} db
  * @param {Request} request
- * @param {{ rateLimitPerMin?: number }} [opts]
+ * @param {{ rateLimitPerMin?: number, cost?: number }} [opts]
  * @returns {Promise<import("../types.js").AgentIdentity | import("../types.js").AgentAuthFailure>}
  */
-export async function verifyToken(db, request, { rateLimitPerMin = 60 } = {}) {
+export async function verifyToken(db, request, { rateLimitPerMin = 60, cost = 1 } = {}) {
   const auth = request.headers.get("Authorization") || "";
   if (!auth.startsWith("Bearer ")) return { ok: false, status: 401, error: "missing bearer token" };
   const token = auth.slice(7).trim();
@@ -160,27 +213,16 @@ export async function verifyToken(db, request, { rateLimitPerMin = 60 } = {}) {
     .bind(hash)
     .first();
   if (!row || row.revoked_at) return { ok: false, status: 401, error: "invalid or revoked token" };
+  const now = Date.now();
   const expiresAt = Number(row.expires_at || 0);
-  if (expiresAt > 0 && expiresAt <= Date.now()) {
+  if (expiresAt > 0 && expiresAt <= now) {
     return { ok: false, status: 401, error: "token expired" };
   }
 
-  const minute = Math.floor(Date.now() / 60000);
-  await db
-    .prepare(
-      `INSERT INTO agent_usage (token_id, minute, count) VALUES (?, ?, 1)
-       ON CONFLICT(token_id, minute) DO UPDATE SET count = count + 1`
-    )
-    .bind(row.id, minute)
-    .run();
-  const usage = await db.prepare(`SELECT count FROM agent_usage WHERE token_id = ? AND minute = ?`).bind(row.id, minute).first();
-  const used = Number(usage?.count || 0);
-  if (used > rateLimitPerMin) {
+  const quota = await consumeTokenQuota(db, Number(row.id), cost, rateLimitPerMin, now);
+  if (!quota.ok) {
     return { ok: false, status: 429, error: `rate limit exceeded (${rateLimitPerMin}/min)`, tokenId: Number(row.id) };
   }
-
-  await db.prepare(`UPDATE agent_tokens SET last_used_at = ?, request_count = request_count + 1 WHERE id = ?`).bind(Date.now(), row.id).run();
-  await db.prepare(`DELETE FROM agent_usage WHERE minute < ?`).bind(minute - 10).run();
 
   return {
     ok: true,
@@ -217,8 +259,9 @@ export function buildPrefixSqlClause(prefixes, col = "recipient") {
       parts.push(`lower(${col}) = ?`);
       binds.push(p);
     } else {
-      parts.push(`(lower(${col}) LIKE ? OR lower(${col}) LIKE ? OR lower(${col}) LIKE ?)`);
-      binds.push(`${p}@%`, `${p}-%`, `${p}+%`);
+      const esc = escapeSqlLike(p);
+      parts.push(`(lower(${col}) LIKE ? ESCAPE '\\' OR lower(${col}) LIKE ? ESCAPE '\\' OR lower(${col}) LIKE ? ESCAPE '\\')`);
+      binds.push(`${esc}@%`, `${esc}-%`, `${esc}+%`);
     }
   }
   return { sql: `(${parts.join(" OR ")})`, binds };

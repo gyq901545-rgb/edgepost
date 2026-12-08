@@ -11,6 +11,7 @@
  *   GET    /latest | /links | /otp
  */
 import { isUnrestricted, userCanAccessAddress } from "../auth.js";
+import { escapeSqlLike } from "../agent/tokens.js";
 import { bumpMailboxVersion, getMailboxVersion } from "../db/schema.js";
 import { extractEmailAddress, normalizeThreadSubject, parseLinksJson } from "../mail/mime.js";
 import { needsTranslation, translateAndPersistRow, translateLineList } from "../mail/translate.js";
@@ -719,9 +720,13 @@ export async function handleMessageRoutes(ctx) {
       b.push(...scopeSql.binds);
     }
     if (toFilter) {
-      const pattern = toFilter.includes("@") ? toFilter : `${toFilter}@%`;
-      conds.push(`lower(recipient) LIKE ?`);
-      b.push(pattern);
+      if (toFilter.includes("@")) {
+        conds.push(`lower(recipient) = ?`);
+        b.push(toFilter);
+      } else {
+        conds.push(`lower(recipient) LIKE ? ESCAPE '\\'`);
+        b.push(`${escapeSqlLike(toFilter)}@%`);
+      }
     }
     if (requireLinks) conds.push(`links_json != '[]' AND links_json != ''`);
     const wSql = conds.length ? `WHERE ${conds.join(" AND ")}` : "";
@@ -762,9 +767,13 @@ export async function handleMessageRoutes(ctx) {
       b.push(...scopeSql.binds);
     }
     if (toFilter) {
-      const pattern = toFilter.includes("@") ? toFilter : `${toFilter}@%`;
-      conds.push(`lower(recipient) LIKE ?`);
-      b.push(pattern);
+      if (toFilter.includes("@")) {
+        conds.push(`lower(recipient) = ?`);
+        b.push(toFilter);
+      } else {
+        conds.push(`lower(recipient) LIKE ? ESCAPE '\\'`);
+        b.push(`${escapeSqlLike(toFilter)}@%`);
+      }
     }
     const row = await env.MAIL_DB.prepare(
       `SELECT id, recipient, sender, subject, otp_code, links_json, substr(text_body, 1, 300) AS snippet, received_at

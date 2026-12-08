@@ -247,6 +247,17 @@ export async function ensureSchema(db) {
     .run();
   await db.prepare(`CREATE INDEX IF NOT EXISTS idx_send_idem_time ON send_idempotency(created_at)`).run();
 
+  await db
+    .prepare(
+      `CREATE TABLE IF NOT EXISTS login_attempts (
+        ip TEXT NOT NULL,
+        minute INTEGER NOT NULL,
+        failures INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY (ip, minute)
+      )`
+    )
+    .run();
+
   await db.prepare(`CREATE INDEX IF NOT EXISTS idx_sent_time ON sent_emails(sent_at DESC)`).run();
   await db.prepare(`CREATE INDEX IF NOT EXISTS idx_sent_thread_key ON sent_emails(thread_key, sent_at DESC)`).run();
 

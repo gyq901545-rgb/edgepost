@@ -77,6 +77,9 @@ export async function runScheduledMaintenance(env, cfg, nowMs = Date.now()) {
   const usageDel = await db.prepare(`DELETE FROM agent_usage WHERE minute < ?`).bind(cutoffMinute).run();
   const cleanedUsageRows = Number(usageDel.meta?.changes || 0);
 
+  const loginDel = await db.prepare(`DELETE FROM login_attempts WHERE minute < ?`).bind(cutoffMinute).run();
+  const cleanedLoginAttemptRows = Number(loginDel.meta?.changes || 0);
+
   const orphanDel = await db
     .prepare(`DELETE FROM email_attachment_chunks WHERE attachment_id NOT IN (SELECT id FROM email_attachments)`)
     .run();
@@ -98,6 +101,7 @@ export async function runScheduledMaintenance(env, cfg, nowMs = Date.now()) {
     purged_trash: purgedTrash,
     purged_spam: purgedSpam,
     cleaned_usage_rows: cleanedUsageRows,
+    cleaned_login_attempt_rows: cleanedLoginAttemptRows,
     cleaned_orphan_chunks: cleanedOrphanChunks,
     cleaned_idempotency_rows: cleanedIdempotencyRows,
     expired_tokens: expiredTokens,

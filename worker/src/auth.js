@@ -9,8 +9,70 @@
 import { canReadPrefix, buildPrefixSqlClause } from "./agent/tokens.js";
 
 export const COOKIE_NAME = "edgepost_session";
+export const DEFAULT_LOGIN_MAX_FAILURES_PER_MIN = 5;
 
 const enc = new TextEncoder();
+
+/**
+ * Extract client IP for brute-force protection (prefers Cloudflare's authoritative header).
+ * @param {Request} request
+ * @returns {string}
+ */
+export function getClientIp(request) {
+  const cfIp = (request.headers.get("CF-Connecting-IP") || "").trim();
+  if (cfIp) return cfIp.slice(0, 64);
+  const xff = (request.headers.get("X-Forwarded-For") || "").split(",")[0].trim();
+  if (xff) return xff.slice(0, 64);
+  return "unknown";
+}
+
+/**
+ * Check whether an IP has exceeded the per-minute failed login threshold.
+ * @param {import("./types.js").D1Database} db
+ * @param {string} ip
+ * @param {number} [maxFailures=5]
+ * @param {number} [nowMs=Date.now()]
+ * @returns {Promise<{ allowed: boolean, failures: number, retryAfterSec: number }>}
+ */
+export async function checkLoginRateLimit(db, ip, maxFailures = DEFAULT_LOGIN_MAX_FAILURES_PER_MIN, nowMs = Date.now()) {
+  const limit = Math.max(1, Math.trunc(Number(maxFailures) || DEFAULT_LOGIN_MAX_FAILURES_PER_MIN));
+  const minute = Math.floor(nowMs / 60000);
+  const retryAfterSec = Math.max(1, 60 - Math.floor((nowMs % 60000) / 1000));
+  const row = await db
+    .prepare(`SELECT failures FROM login_attempts WHERE ip = ? AND minute = ?`)
+    .bind(ip, minute)
+    .first();
+  const failures = Number(row?.failures || 0);
+  return { allowed: failures < limit, failures, retryAfterSec };
+}
+
+/**
+ * Record a failed login attempt for the given IP in the current minute bucket.
+ * @param {import("./types.js").D1Database} db
+ * @param {string} ip
+ * @param {number} [nowMs=Date.now()]
+ */
+export async function recordLoginFailure(db, ip, nowMs = Date.now()) {
+  const minute = Math.floor(nowMs / 60000);
+  await db
+    .prepare(
+      `INSERT INTO login_attempts (ip, minute, failures) VALUES (?, ?, 1)
+       ON CONFLICT(ip, minute) DO UPDATE SET failures = failures + 1`
+    )
+    .bind(ip, minute)
+    .run();
+}
+
+/**
+ * Clear failed login attempts for the given IP in the current minute bucket after a valid login.
+ * @param {import("./types.js").D1Database} db
+ * @param {string} ip
+ * @param {number} [nowMs=Date.now()]
+ */
+export async function clearLoginFailures(db, ip, nowMs = Date.now()) {
+  const minute = Math.floor(nowMs / 60000);
+  await db.prepare(`DELETE FROM login_attempts WHERE ip = ? AND minute = ?`).bind(ip, minute).run();
+}
 
 export function timingSafeEqual(a, b) {
   if (typeof a !== "string" || typeof b !== "string") return false;

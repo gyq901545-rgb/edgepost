@@ -84,6 +84,7 @@ export interface EdgePostEnv {
   MAX_EMAIL_ATTACHMENT_BYTES?: string;
   TRASH_RETENTION_DAYS?: string;
   SPAM_RETENTION_DAYS?: string;
+  LOGIN_MAX_FAILURES_PER_MIN?: string;
   RESEND_API_KEY?: string;
   BREVO_API_KEY?: string;
   MAILGUN_API_KEY?: string;
@@ -207,6 +208,7 @@ export interface MaintenanceSummary {
   purged_trash: number;
   purged_spam: number;
   cleaned_usage_rows: number;
+  cleaned_login_attempt_rows?: number;
   cleaned_orphan_chunks: number;
   cleaned_idempotency_rows?: number;
   expired_tokens: number;

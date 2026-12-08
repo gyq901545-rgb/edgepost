@@ -17,6 +17,7 @@ import { handleInboundEmail } from "./mail/inbound.js";
 import { computeThreadKey } from "./mail/mime.js";
 import {
   COOKIE_NAME,
+  DEFAULT_LOGIN_MAX_FAILURES_PER_MIN,
   authenticateLogin,
   signSessionCookie,
   verifySessionCookie,
@@ -24,6 +25,10 @@ import {
   isAdmin,
   isMultiUserEnabled,
   userRecipientSql,
+  getClientIp,
+  checkLoginRateLimit,
+  recordLoginFailure,
+  clearLoginFailures,
 } from "./auth.js";
 import { readJsonBody } from "./validate.js";
 import { handleMessageRoutes } from "./routes/messages.js";
@@ -102,25 +107,40 @@ export default {
     }
 
     if (request.method === "GET" && path === "/health") {
-      return Response.json({
-        ok: !cfg.invalid,
-        service: "edgepost",
-        version: "1.2.0",
-        domain: cfg.domain || null,
-        domains: cfg.domains,
-        error: cfg.invalid ? cfg.error : undefined,
-        provider: cfg.provider,
-        providers: providerStatus(env),
-        r2_enabled: cfg.r2,
-        max_attachment_mb: Math.round(cfg.limits.maxBytesPerAtt / 1024 / 1024),
-        multi_user: cfg.multiUser,
-        agent_api: cfg.agent.enabled,
-        mcp_endpoint: cfg.agent.enabled ? "/mcp" : null,
-        openapi_endpoint: cfg.agent.enabled ? "/agent/openapi.json" : null,
-        ai_enabled: Boolean(env.AI),
-        retention: cfg.retention,
-        features: cfg.features,
-      });
+      const caller = await resolveAuthUser(request, env, cfg);
+      if (isAdmin(caller)) {
+        return Response.json(
+          {
+            ok: !cfg.invalid,
+            service: "edgepost",
+            version: "1.2.0",
+            domain: cfg.domain || null,
+            domains: cfg.domains,
+            error: cfg.invalid ? cfg.error : undefined,
+            provider: cfg.provider,
+            providers: providerStatus(env),
+            r2_enabled: cfg.r2,
+            max_attachment_mb: Math.round(cfg.limits.maxBytesPerAtt / 1024 / 1024),
+            multi_user: cfg.multiUser,
+            agent_api: cfg.agent.enabled,
+            mcp_endpoint: cfg.agent.enabled ? "/mcp" : null,
+            openapi_endpoint: cfg.agent.enabled ? "/agent/openapi.json" : null,
+            ai_enabled: Boolean(env.AI),
+            retention: cfg.retention,
+            features: cfg.features,
+          },
+          { headers: { "Cache-Control": "no-store" } }
+        );
+      }
+      return Response.json(
+        {
+          ok: !cfg.invalid,
+          service: "edgepost",
+          version: "1.2.0",
+          ...(cfg.invalid ? { error: "misconfigured" } : {}),
+        },
+        { headers: { "Cache-Control": "no-store" } }
+      );
     }
 
     if (request.method === "GET" && path === "/ui/me") {
@@ -136,10 +156,37 @@ export default {
     }
 
     if (request.method === "POST" && path === "/ui/login") {
+      const clientIp = getClientIp(request);
+      const maxLoginFailures = Number(env.LOGIN_MAX_FAILURES_PER_MIN || DEFAULT_LOGIN_MAX_FAILURES_PER_MIN);
+      if (env.MAIL_DB) {
+        await ensureSchema(env.MAIL_DB);
+        const rl = await checkLoginRateLimit(env.MAIL_DB, clientIp, maxLoginFailures);
+        if (!rl.allowed) {
+          return Response.json(
+            { ok: false, error: "登录尝试过于频繁，请稍后再试" },
+            {
+              status: 429,
+              headers: {
+                "Retry-After": String(rl.retryAfterSec),
+                "Cache-Control": "no-store",
+              },
+            }
+          );
+        }
+      }
       const body = await readJsonBody(request);
       const authRes = authenticateLogin(cfg, env, { email: body.email, password: body.password });
       if (!authRes.ok) {
-        return Response.json({ ok: false, error: authRes.error }, { status: 401 });
+        if (env.MAIL_DB) {
+          await recordLoginFailure(env.MAIL_DB, clientIp);
+        }
+        return Response.json(
+          { ok: false, error: authRes.error },
+          { status: 401, headers: { "Cache-Control": "no-store" } }
+        );
+      }
+      if (env.MAIL_DB) {
+        await clearLoginFailures(env.MAIL_DB, clientIp);
       }
       const tok = await signSessionCookie(authRes.user, env);
       return Response.json(

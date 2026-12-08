@@ -6,8 +6,11 @@
  * — zero local Node installation, full per-prefix scope isolation, rate-limiting,
  * prompt-injection sanitization, idempotent send, and threaded reply support.
  */
-import { verifyToken } from "./tokens.js";
+import { verifyToken, consumeTokenQuota } from "./tokens.js";
 import { executeAgentSend, queryAgentLatest, queryAgentLinks, queryAgentOtp, readAgentMessage } from "./routes.js";
+
+export const MAX_MCP_BATCH_SIZE = 10;
+const MAX_MCP_BATCH_WAIT_MS = 25000;
 
 export const MCP_TOOLS = [
   {
@@ -101,7 +104,7 @@ function rpcJson(payload, status = 200) {
   return Response.json(payload, { status, headers: CORS_HEADERS });
 }
 
-async function handleSingleRpc(msg, { db, identity, cfg, sendMail, headerIdemKey }) {
+async function handleSingleRpc(msg, { db, identity, cfg, sendMail, headerIdemKey, waitBudget = null }) {
   if (!msg || typeof msg !== "object" || msg.jsonrpc !== "2.0" || typeof msg.method !== "string") {
     return { jsonrpc: "2.0", id: msg?.id ?? null, error: { code: -32600, message: "Invalid JSON-RPC 2.0 request" } };
   }
@@ -140,11 +143,17 @@ async function handleSingleRpc(msg, { db, identity, cfg, sendMail, headerIdemKey
         onlyOtp: Boolean(args.has_otp),
       });
     } else if (toolName === "get_otp") {
+      const requestedWait = Math.max(0, Math.min(Number(args.wait_ms || 0), 25000));
+      const allowedWait = waitBudget ? Math.min(requestedWait, waitBudget.remaining) : requestedWait;
+      const startedAt = Date.now();
       out = await queryAgentOtp(db, identity, {
         prefix: args.prefix,
         since_minutes: args.since_minutes,
-        wait_ms: args.wait_ms,
+        wait_ms: allowedWait,
       });
+      if (waitBudget) {
+        waitBudget.remaining = Math.max(0, waitBudget.remaining - (Date.now() - startedAt));
+      }
     } else if (toolName === "get_action_links") {
       out = await queryAgentLinks(db, identity, cfg, {
         prefix: args.prefix,
@@ -233,9 +242,29 @@ export async function handleHostedMcpRequest(request, cfg, deps) {
   };
 
   if (Array.isArray(parsed)) {
+    if (parsed.length === 0) {
+      return rpcJson({ jsonrpc: "2.0", id: null, error: { code: -32600, message: "Invalid Request: empty batch" } }, 400);
+    }
+    if (parsed.length > MAX_MCP_BATCH_SIZE) {
+      return rpcJson(
+        { jsonrpc: "2.0", id: null, error: { code: -32600, message: `JSON-RPC batch size exceeds maximum (${MAX_MCP_BATCH_SIZE})` } },
+        400
+      );
+    }
+    const extraUnits = parsed.length - 1;
+    if (extraUnits > 0) {
+      const extraQuota = await consumeTokenQuota(deps.db, identity.tokenId, extraUnits, cfg.agent.rateLimitPerMin);
+      if (!extraQuota.ok) {
+        return rpcJson(
+          { jsonrpc: "2.0", id: null, error: { code: -32001, message: `rate limit exceeded (${cfg.agent.rateLimitPerMin}/min)` } },
+          429
+        );
+      }
+    }
+    const batchCtx = { ...ctx, waitBudget: { remaining: MAX_MCP_BATCH_WAIT_MS } };
     const replies = [];
     for (const item of parsed) {
-      const res = await handleSingleRpc(item, ctx);
+      const res = await handleSingleRpc(item, batchCtx);
       if (res !== null) replies.push(res);
     }
     if (!replies.length) return new Response(null, { status: 202, headers: CORS_HEADERS });

@@ -238,7 +238,20 @@ test("Multi-domain config supports /health, /aliases, /send, and frontend domain
     },
   });
 
-  const health = await (await worker.fetch(new Request("https://mail.alpha.example/health"), env)).json();
+  const publicHealth = await (await worker.fetch(new Request("https://mail.alpha.example/health"), env)).json();
+  assert.equal(publicHealth.ok, true);
+  assert.equal(publicHealth.service, "edgepost");
+  assert.equal(publicHealth.domains, undefined);
+  assert.equal(publicHealth.providers, undefined);
+
+  const health = await (
+    await worker.fetch(
+      new Request("https://mail.alpha.example/health", {
+        headers: { Authorization: "Bearer admin-tok" },
+      }),
+      env
+    )
+  ).json();
   assert.deepEqual(health.domains, ["alpha.example", "beta.example"]);
   assert.equal(health.mcp_endpoint, "/mcp");
 

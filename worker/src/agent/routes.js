@@ -268,16 +268,53 @@ export async function executeAgentSend(db, identity, cfg, body, opts = {}) {
 
   const rawIdem = String(idempotencyKey || body.idempotency_key || "").trim().slice(0, 128);
   const scopedIdemKey = rawIdem ? `${identity.tokenId}:${rawIdem}` : "";
+  const IDEM_TTL_MS = 86400 * 1000;
+  const IDEM_INFLIGHT_STALE_MS = 60 * 1000;
   let payloadHash = "";
+  let claimedLock = false;
+
   if (scopedIdemKey) {
+    const now = Date.now();
     payloadHash = await sha256Hex(JSON.stringify({ fromAddress, toList, ccList, bccList, subject, text, html, inReplyTo }));
-    const existing = await db
-      .prepare(`SELECT payload_hash, status_code, response_json, created_at FROM send_idempotency WHERE idem_key = ?`)
-      .bind(scopedIdemKey)
-      .first();
-    if (existing && Date.now() - Number(existing.created_at || 0) < 86400 * 1000) {
+    // Reclaim expired completed entries (>24h) or abandoned in-flight locks (>60s) atomically before claiming.
+    await db
+      .prepare(
+        `DELETE FROM send_idempotency
+         WHERE idem_key = ?
+           AND (created_at < ? OR (status_code = 0 AND created_at < ?))`
+      )
+      .bind(scopedIdemKey, now - IDEM_TTL_MS, now - IDEM_INFLIGHT_STALE_MS)
+      .run();
+
+    const claim = await db
+      .prepare(
+        `INSERT OR IGNORE INTO send_idempotency (idem_key, token_id, payload_hash, status_code, response_json, created_at)
+         VALUES (?, ?, ?, 0, '{"in_flight":true}', ?)`
+      )
+      .bind(scopedIdemKey, Number(identity.tokenId || 0), payloadHash, now)
+      .run();
+
+    if (Number(claim.meta?.changes || 0) === 0) {
+      const existing = await db
+        .prepare(`SELECT payload_hash, status_code, response_json, created_at FROM send_idempotency WHERE idem_key = ?`)
+        .bind(scopedIdemKey)
+        .first();
+      if (!existing) {
+        return {
+          status: 409,
+          body: { ok: false, error: "idempotency lock contention, please retry" },
+          headers: { "Retry-After": "1" },
+        };
+      }
       if (existing.payload_hash !== payloadHash) {
         return { status: 409, body: { ok: false, error: "idempotency key reused with different payload" } };
+      }
+      if (Number(existing.status_code) === 0) {
+        return {
+          status: 409,
+          body: { ok: false, error: "request with this idempotency key is already in progress" },
+          headers: { "Retry-After": "2" },
+        };
       }
       const cached = JSON.parse(existing.response_json || "{}");
       return {
@@ -286,22 +323,40 @@ export async function executeAgentSend(db, identity, cfg, body, opts = {}) {
         headers: { "X-Idempotency-Replayed": "true" },
       };
     }
+    claimedLock = true;
   }
 
+  const releaseInflightLock = async () => {
+    if (!claimedLock || !scopedIdemKey) return;
+    try {
+      await db.prepare(`DELETE FROM send_idempotency WHERE idem_key = ? AND status_code = 0`).bind(scopedIdemKey).run();
+    } catch {}
+  };
+
   if (!sendMail) {
+    await releaseInflightLock();
     return { status: 500, body: { ok: false, error: "send bridge unavailable" } };
   }
-  const r = await sendMail({
-    from: body.from_name ? `${body.from_name} <${fromAddress}>` : fromAddress,
-    to: toList,
-    cc: ccList,
-    bcc: bccList,
-    subject,
-    text,
-    html,
-    replyTo: fromAddress,
-    headers,
-  });
+
+  /** @type {import("../types.js").OutboundResult} */
+  let r;
+  try {
+    r = await sendMail({
+      from: body.from_name ? `${body.from_name} <${fromAddress}>` : fromAddress,
+      to: toList,
+      cc: ccList,
+      bcc: bccList,
+      subject,
+      text,
+      html,
+      replyTo: fromAddress,
+      headers,
+    });
+  } catch (err) {
+    await releaseInflightLock();
+    throw err;
+  }
+
   const respBody = {
     ok: r.ok,
     provider: r.provider,
@@ -311,17 +366,17 @@ export async function executeAgentSend(db, identity, cfg, body, opts = {}) {
     ...(replyRow ? { reply_to_id: replyRow.id } : {}),
   };
   const status = r.ok ? 200 : r.status || 502;
-  if (scopedIdemKey && r.ok) {
-    try {
-      await db
-        .prepare(
-          `INSERT INTO send_idempotency (idem_key, token_id, payload_hash, status_code, response_json, created_at)
-           VALUES (?, ?, ?, ?, ?, ?)
-           ON CONFLICT(idem_key) DO UPDATE SET payload_hash = excluded.payload_hash, status_code = excluded.status_code, response_json = excluded.response_json, created_at = excluded.created_at`
-        )
-        .bind(scopedIdemKey, Number(identity.tokenId || 0), payloadHash, status, JSON.stringify(respBody), Date.now())
-        .run();
-    } catch {}
+  if (claimedLock && scopedIdemKey) {
+    if (r.ok) {
+      try {
+        await db
+          .prepare(`UPDATE send_idempotency SET status_code = ?, response_json = ?, created_at = ? WHERE idem_key = ?`)
+          .bind(status, JSON.stringify(respBody), Date.now(), scopedIdemKey)
+          .run();
+      } catch {}
+    } else {
+      await releaseInflightLock();
+    }
   }
   return { status, body: respBody };
 }
