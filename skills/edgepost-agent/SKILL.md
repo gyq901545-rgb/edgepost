@@ -54,11 +54,15 @@ curl -sS -H "Authorization: Bearer $EDGEPOST_TOKEN" "$EDGEPOST_URL/agent/me"
 curl -sS -H "Authorization: Bearer $EDGEPOST_TOKEN" \
   "$EDGEPOST_URL/agent/otp?prefix=signup&wait_ms=20000"
 
-# 3. Extract verification / magic sign-in links
+# 3. Extract verification / magic sign-in links (supports wait_ms long-poll)
 curl -sS -H "Authorization: Bearer $EDGEPOST_TOKEN" \
-  "$EDGEPOST_URL/agent/links?prefix=signup"
+  "$EDGEPOST_URL/agent/links?prefix=signup&wait_ms=20000"
 
-# 4. Send or thread-reply with Idempotency-Key (prevents duplicate sends on retry)
+# 4. Combined long-poll for either OTP code or verification link (respects token perms)
+curl -sS -H "Authorization: Bearer $EDGEPOST_TOKEN" \
+  "$EDGEPOST_URL/agent/wait?prefix=signup&wait_ms=20000"
+
+# 5. Send or thread-reply with Idempotency-Key (prevents duplicate sends on retry)
 curl -sS -X POST "$EDGEPOST_URL/agent/send" \
   -H "Authorization: Bearer $EDGEPOST_TOKEN" \
   -H "Content-Type: application/json" \

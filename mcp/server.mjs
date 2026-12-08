@@ -48,12 +48,25 @@ const TOOLS = [
   },
   {
     name: "get_action_links",
-    description: "Return login / verify / magic-link URLs extracted from recent mail (for one-click sign-in flows).",
+    description: "Return login / verify / magic-link URLs extracted from recent mail (supports wait_ms long-poll).",
     inputSchema: {
       type: "object",
       properties: {
         prefix: { type: "string" },
         since_minutes: { type: "number", default: 30 },
+        wait_ms: { type: "number", description: "Wait up to N ms for a fresh link (max 25000)", default: 0 },
+      },
+    },
+  },
+  {
+    name: "wait_for_verification",
+    description: "Combined long-poll helper returning the newest OTP code and/or verification link matching token perms.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        prefix: { type: "string" },
+        since_minutes: { type: "number", default: 30 },
+        wait_ms: { type: "number", description: "Wait up to N ms for verification mail (max 25000)", default: 0 },
       },
     },
   },
@@ -124,7 +137,9 @@ async function callTool(name, args = {}) {
     case "get_otp":
       return api(`/agent/otp?${qs({ prefix: args.prefix, wait_ms: args.wait_ms })}`);
     case "get_action_links":
-      return api(`/agent/links?${qs({ prefix: args.prefix, since_minutes: args.since_minutes })}`);
+      return api(`/agent/links?${qs({ prefix: args.prefix, since_minutes: args.since_minutes, wait_ms: args.wait_ms })}`);
+    case "wait_for_verification":
+      return api(`/agent/wait?${qs({ prefix: args.prefix, since_minutes: args.since_minutes, wait_ms: args.wait_ms })}`);
     case "read_message": {
       const data = await api(`/agent/latest?${qs({ prefix: args.prefix, limit: 20, since_minutes: 10080 })}`);
       const hit = (data.items || []).find((m) => Number(m.id) === Number(args.id));

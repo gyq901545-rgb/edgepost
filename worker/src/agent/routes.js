@@ -9,8 +9,9 @@
  *   GET  /agent/openapi.json      machine-readable OpenAPI 3.1 schema (public)
  *   GET  /agent/me                token self-check (scope + perms + domains)
  *   GET  /agent/latest            newest mails in scope (subject/otp/links/safe text)
- *   GET  /agent/otp               newest OTP (supports wait_ms long-poll)
- *   GET  /agent/links             newest action links (login / verify)
+ *   GET  /agent/otp               newest OTP (supports wait_ms long-poll + safety flags)
+ *   GET  /agent/links             newest action links (supports wait_ms long-poll + safety flags)
+ *   GET  /agent/wait              combined long-poll waiting for newest OTP or action link
  *   POST /agent/send              send / thread-reply with optional Idempotency-Key (perm: send)
  *   GET  /agent/tokens            list tokens            [admin]
  *   POST /agent/tokens            create token           [admin]
@@ -54,9 +55,9 @@ function sinceMs(url, fallbackMinutes = 30) {
 
 /**
  * @param {import("../types.js").D1Database} db
- * @param {{ prefixes: string[], since: number, limit?: number, onlyOtp?: boolean, onlyAction?: boolean }} opts
+ * @param {{ prefixes: string[], since: number, limit?: number, onlyOtp?: boolean, onlyAction?: boolean, onlyOtpOrAction?: boolean }} opts
  */
-async function latestRows(db, { prefixes, since, limit = 5, onlyOtp = false, onlyAction = false }) {
+async function latestRows(db, { prefixes, since, limit = 5, onlyOtp = false, onlyAction = false, onlyOtpOrAction = false }) {
   const lim = Math.max(1, Math.min(Number(limit) || 5, 50));
   const where = ["received_at >= ?", "folder != 'trash'"];
   const binds = [since];
@@ -67,6 +68,7 @@ async function latestRows(db, { prefixes, since, limit = 5, onlyOtp = false, onl
   }
   if (onlyOtp) where.push("otp_code != ''");
   if (onlyAction) where.push("links_json LIKE '%\"is_action\":true%'");
+  if (onlyOtpOrAction) where.push("(otp_code != '' OR links_json LIKE '%\"is_action\":true%')");
   const sql = `SELECT id, recipient, sender, subject, subject_zh, text_body, text_zh, html_body, otp_code, links_json,
                       is_read, folder, attachment_count, received_at, message_id, auth_status
                FROM inbound_emails WHERE ${where.join(" AND ")} ORDER BY received_at DESC LIMIT ${lim}`;
@@ -133,7 +135,7 @@ export async function queryAgentLatest(db, identity, cfg, opts = {}) {
   return { status: 200, body: { ok: true, count: items.length, items } };
 }
 
-export async function queryAgentOtp(db, identity, opts = {}) {
+export async function queryAgentOtp(db, identity, opts = {}, cfg = null) {
   if (!hasPerm(identity, "otp")) return { status: 403, body: { ok: false, error: "token lacks 'otp' permission" } };
   const scope = resolveRequestedPrefixes(identity, opts.prefix);
   if (!scope.ok) return { status: scope.status, body: { ok: false, error: scope.error } };
@@ -142,10 +144,12 @@ export async function queryAgentOtp(db, identity, opts = {}) {
     : Date.now() - Math.max(1, Math.min(Number(opts.since_minutes || 10), 10080)) * 60000;
   const waitMs = Math.max(0, Math.min(Number(opts.wait_ms || 0), 25000));
   const deadline = Date.now() + waitMs;
+  const sanitize = cfg?.agent?.sanitizeForLLM ?? true;
   for (;;) {
     const rows = await latestRows(db, { prefixes: scope.prefixes, since, limit: 10, onlyOtp: true });
     const hit = rows.find((r) => canReadPrefix(identity, r.recipient) && r.otp_code);
     if (hit) {
+      const m = await mapAgentMail(hit, { includeBody: false, sanitize });
       return {
         status: 200,
         body: {
@@ -157,6 +161,10 @@ export async function queryAgentOtp(db, identity, opts = {}) {
           subject: hit.subject,
           received_at: hit.received_at,
           id: hit.id,
+          primary_link: m.primary_link,
+          action_links: m.action_links,
+          safe: m.safe,
+          safety_flags: m.safety_flags,
         },
       };
     }
@@ -172,15 +180,89 @@ export async function queryAgentLinks(db, identity, cfg, opts = {}) {
   const since = Number.isFinite(Number(opts.since))
     ? Number(opts.since)
     : Date.now() - Math.max(1, Math.min(Number(opts.since_minutes || 30), 10080)) * 60000;
-  const rows = await latestRows(db, { prefixes: scope.prefixes, since, limit: 10, onlyAction: true });
-  const scopedRows = rows.filter((r) => canReadPrefix(identity, r.recipient));
-  const items = await Promise.all(
-    scopedRows.map(async (r) => {
-      const m = await mapAgentMail(r, { includeBody: false, sanitize: cfg.agent.sanitizeForLLM });
-      return { id: m.id, to: m.to, from: m.from, subject: m.subject, received_at: m.received_at, primary_link: m.primary_link, action_links: m.action_links };
-    })
-  );
-  return { status: 200, body: { ok: true, count: items.length, items } };
+  const waitMs = Math.max(0, Math.min(Number(opts.wait_ms || 0), 25000));
+  const deadline = Date.now() + waitMs;
+  for (;;) {
+    const rows = await latestRows(db, { prefixes: scope.prefixes, since, limit: 10, onlyAction: true });
+    const scopedRows = rows.filter((r) => canReadPrefix(identity, r.recipient));
+    if (scopedRows.length || Date.now() >= deadline) {
+      const items = await Promise.all(
+        scopedRows.map(async (r) => {
+          const m = await mapAgentMail(r, { includeBody: false, sanitize: cfg.agent.sanitizeForLLM });
+          return {
+            id: m.id,
+            to: m.to,
+            from: m.from,
+            subject: m.subject,
+            received_at: m.received_at,
+            primary_link: m.primary_link,
+            action_links: m.action_links,
+            safe: m.safe,
+            safety_flags: m.safety_flags,
+          };
+        })
+      );
+      return { status: 200, body: { ok: true, count: items.length, items, ...(waitMs > 0 ? { waited_ms: waitMs } : {}) } };
+    }
+    await new Promise((r) => setTimeout(r, 1200));
+  }
+}
+
+export async function queryAgentWait(db, identity, cfg, opts = {}) {
+  const allowOtp = hasPerm(identity, "otp");
+  const allowLinks = hasPerm(identity, "links");
+  if (!allowOtp && !allowLinks) {
+    return { status: 403, body: { ok: false, error: "token lacks 'otp' or 'links' permission" } };
+  }
+  const scope = resolveRequestedPrefixes(identity, opts.prefix);
+  if (!scope.ok) return { status: scope.status, body: { ok: false, error: scope.error } };
+  const since = Number.isFinite(Number(opts.since))
+    ? Number(opts.since)
+    : Date.now() - Math.max(1, Math.min(Number(opts.since_minutes || 10), 10080)) * 60000;
+  const waitMs = Math.max(0, Math.min(Number(opts.wait_ms || 0), 25000));
+  const deadline = Date.now() + waitMs;
+  for (;;) {
+    const rows = await latestRows(db, {
+      prefixes: scope.prefixes,
+      since,
+      limit: 10,
+      onlyOtp: allowOtp && !allowLinks,
+      onlyAction: !allowOtp && allowLinks,
+      onlyOtpOrAction: allowOtp && allowLinks,
+    });
+    const hit = rows.find((r) => canReadPrefix(identity, r.recipient));
+    if (hit) {
+      const m = await mapAgentMail(hit, { includeBody: false, sanitize: cfg.agent.sanitizeForLLM });
+      const otpVal = allowOtp ? m.otp : "";
+      const primaryLink = allowLinks ? m.primary_link : "";
+      const actionLinks = allowLinks ? m.action_links : [];
+      if (otpVal || primaryLink) {
+        const kind = otpVal && primaryLink ? "both" : otpVal ? "otp" : "link";
+        return {
+          status: 200,
+          body: {
+            ok: true,
+            found: true,
+            kind,
+            otp: otpVal,
+            primary_link: primaryLink,
+            action_links: actionLinks,
+            to: m.to,
+            from: m.from,
+            subject: m.subject,
+            received_at: m.received_at,
+            id: m.id,
+            safe: m.safe,
+            safety_flags: m.safety_flags,
+          },
+        };
+      }
+    }
+    if (Date.now() >= deadline) {
+      return { status: 200, body: { ok: true, found: false, kind: "none", otp: "", primary_link: "", action_links: [], waited_ms: waitMs } };
+    }
+    await new Promise((r) => setTimeout(r, 1200));
+  }
 }
 
 export async function readAgentMessage(db, identity, cfg, rawId) {
@@ -485,11 +567,16 @@ export async function handleAgentRoute(request, env, cfg, url, deps) {
   }
 
   if (path === "/agent/otp" && request.method === "GET") {
-    const out = await queryAgentOtp(db, identity, {
-      prefix: url.searchParams.get("prefix"),
-      since: sinceMs(url, 10),
-      wait_ms: url.searchParams.get("wait_ms"),
-    });
+    const out = await queryAgentOtp(
+      db,
+      identity,
+      {
+        prefix: url.searchParams.get("prefix"),
+        since: sinceMs(url, 10),
+        wait_ms: url.searchParams.get("wait_ms"),
+      },
+      cfg
+    );
     return json(out.body, out.status);
   }
 
@@ -497,6 +584,16 @@ export async function handleAgentRoute(request, env, cfg, url, deps) {
     const out = await queryAgentLinks(db, identity, cfg, {
       prefix: url.searchParams.get("prefix"),
       since: sinceMs(url, 30),
+      wait_ms: url.searchParams.get("wait_ms"),
+    });
+    return json(out.body, out.status);
+  }
+
+  if (path === "/agent/wait" && request.method === "GET") {
+    const out = await queryAgentWait(db, identity, cfg, {
+      prefix: url.searchParams.get("prefix"),
+      since: sinceMs(url, 10),
+      wait_ms: url.searchParams.get("wait_ms"),
     });
     return json(out.body, out.status);
   }

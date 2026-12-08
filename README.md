@@ -55,8 +55,9 @@ prompt-injection sanitizing, and a bundled MCP server.
 - **Scoped tokens**: `ep_<keyId>_<secret>`, stored hashed, prefix-scoped, optional `expires_in_days` auto-expiry, instantly revocable
 - **Hosted Remote MCP (`POST /mcp`)** + local stdio MCP (`mcp/server.mjs`): zero-install Streamable HTTP JSON-RPC 2.0 secured by the same prefix-scoped `ep_` tokens
 - **OpenAPI 3.1 (`GET /agent/openapi.json`) + bundled [`SKILL.md`](./skills/edgepost-agent/SKILL.md)** for Dify, n8n, GPT Actions, Claude Code, and Codex
-- `GET /agent/otp` — newest verification code, supports long-poll (`wait_ms`)
-- `GET /agent/links` — login / verify / magic-link URLs, ranked
+- `GET /agent/otp` — newest verification code + safety flags, supports long-poll (`wait_ms`)
+- `GET /agent/links` — login / verify / magic-link URLs, ranked, supports long-poll (`wait_ms`) + safety flags
+- `GET /agent/wait` — combined long-poll endpoint returning whichever arrives first (OTP and/or verification link, strictly scoped by token perms)
 - `GET /agent/latest` — sanitized mail JSON for LLM consumption
 - `POST /agent/send` — send or **thread-reply (`reply_to_id`)** with **`Idempotency-Key`** deduplication (prevents duplicate sends on retries)
 - **Prompt-injection sanitizer**: Cloudflare native `HTMLRewriter` (with nesting-aware DOM state-machine fallback) strips zero-width chars, HTML comments, `hidden`/`aria-hidden`, CSS-hidden (`display:none`, `color:transparent`, off-screen, comment-obfuscated) subtrees; flags and quotes injection payloads
@@ -221,7 +222,7 @@ scripts/build.mjs     # inlines web/ into the Worker
 scripts/init.mjs      # interactive + --yes non-interactive setup wizard
 scripts/provision.mjs # zero-click Cloudflare Email Routing / DNS / Resend / Custom Domain API
 mcp/server.mjs        # MCP stdio server
-tests/                # 82 tests: MIME/GBK/CID, sanitizer, persist-first inbound, Cron purge, doctor/provisioner, providers, Remote MCP, idempotent send, 304 sync, webhooks, security hardening, multi-user/R2
+tests/                # 83 tests: MIME/GBK/CID, sanitizer, persist-first inbound, Cron purge, doctor/provisioner, providers, Remote MCP, idempotent send, 304 sync, webhooks, security hardening, multi-user/R2
 ```
 
 ```bash
@@ -229,7 +230,7 @@ npm run build         # inline web/ → worker/src/generated/web.js
 npm run dev           # wrangler dev (local D1)
 npm run check         # node --check across scripts & worker modules
 npm run typecheck     # tsc --noEmit (JSDoc static type check)
-npm test              # build + node --test (82 tests)
+npm test              # build + node --test (83 tests)
 npm run provision     # standalone Cloudflare DNS + Email Routing + Resend provisioner (--dry-run supported)
 npm run deploy        # build + wrangler deploy
 ```

@@ -8,7 +8,7 @@
  */
 import { EDGEPOST_VERSION } from "../config.js";
 import { verifyToken, consumeTokenQuota } from "./tokens.js";
-import { executeAgentSend, queryAgentLatest, queryAgentLinks, queryAgentOtp, readAgentMessage } from "./routes.js";
+import { executeAgentSend, queryAgentLatest, queryAgentLinks, queryAgentOtp, queryAgentWait, readAgentMessage } from "./routes.js";
 
 export const MAX_MCP_BATCH_SIZE = 10;
 const MAX_MCP_BATCH_WAIT_MS = 25000;
@@ -41,12 +41,25 @@ export const MCP_TOOLS = [
   },
   {
     name: "get_action_links",
-    description: "Return ranked login / verify / magic-link URLs from recent emails in scope.",
+    description: "Return ranked login / verify / magic-link URLs from recent emails in scope. Supports up to 25000ms long-poll waiting.",
     inputSchema: {
       type: "object",
       properties: {
         prefix: { type: "string" },
         since_minutes: { type: "number", default: 30 },
+        wait_ms: { type: "number", description: "Long-poll wait time in ms (max 25000)", default: 0 },
+      },
+    },
+  },
+  {
+    name: "wait_for_verification",
+    description: "Wait (up to 25000ms long-poll) for the newest email containing either a verification OTP code or an action/magic link.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        prefix: { type: "string" },
+        since_minutes: { type: "number", default: 10 },
+        wait_ms: { type: "number", description: "Long-poll wait time in ms (max 25000)", default: 0 },
       },
     },
   },
@@ -147,7 +160,24 @@ async function handleSingleRpc(msg, { db, identity, cfg, sendMail, headerIdemKey
       const requestedWait = Math.max(0, Math.min(Number(args.wait_ms || 0), 25000));
       const allowedWait = waitBudget ? Math.min(requestedWait, waitBudget.remaining) : requestedWait;
       const startedAt = Date.now();
-      out = await queryAgentOtp(db, identity, {
+      out = await queryAgentOtp(
+        db,
+        identity,
+        {
+          prefix: args.prefix,
+          since_minutes: args.since_minutes,
+          wait_ms: allowedWait,
+        },
+        cfg
+      );
+      if (waitBudget) {
+        waitBudget.remaining = Math.max(0, waitBudget.remaining - (Date.now() - startedAt));
+      }
+    } else if (toolName === "get_action_links") {
+      const requestedWait = Math.max(0, Math.min(Number(args.wait_ms || 0), 25000));
+      const allowedWait = waitBudget ? Math.min(requestedWait, waitBudget.remaining) : requestedWait;
+      const startedAt = Date.now();
+      out = await queryAgentLinks(db, identity, cfg, {
         prefix: args.prefix,
         since_minutes: args.since_minutes,
         wait_ms: allowedWait,
@@ -155,11 +185,18 @@ async function handleSingleRpc(msg, { db, identity, cfg, sendMail, headerIdemKey
       if (waitBudget) {
         waitBudget.remaining = Math.max(0, waitBudget.remaining - (Date.now() - startedAt));
       }
-    } else if (toolName === "get_action_links") {
-      out = await queryAgentLinks(db, identity, cfg, {
+    } else if (toolName === "wait_for_verification") {
+      const requestedWait = Math.max(0, Math.min(Number(args.wait_ms || 0), 25000));
+      const allowedWait = waitBudget ? Math.min(requestedWait, waitBudget.remaining) : requestedWait;
+      const startedAt = Date.now();
+      out = await queryAgentWait(db, identity, cfg, {
         prefix: args.prefix,
         since_minutes: args.since_minutes,
+        wait_ms: allowedWait,
       });
+      if (waitBudget) {
+        waitBudget.remaining = Math.max(0, waitBudget.remaining - (Date.now() - startedAt));
+      }
     } else if (toolName === "read_message") {
       out = await readAgentMessage(db, identity, cfg, args.id);
     } else if (toolName === "send_mail" || toolName === "reply_mail") {

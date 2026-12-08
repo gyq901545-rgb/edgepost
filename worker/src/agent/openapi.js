@@ -122,21 +122,38 @@ export function buildOpenApiSpec(cfg, baseUrl) {
           parameters: [
             { name: "prefix", in: "query", schema: { type: "string" } },
             { name: "since_minutes", in: "query", schema: { type: "integer", default: 10 } },
+            { name: "since_ms", in: "query", schema: { type: "integer" } },
             { name: "wait_ms", in: "query", schema: { type: "integer", minimum: 0, maximum: 25000, default: 0 } },
           ],
-          responses: { "200": { description: "OTP lookup result" } },
+          responses: { "200": { description: "OTP lookup result (includes primary_link & safety flags)" } },
         },
       },
       "/agent/links": {
         get: {
           operationId: "getActionLinks",
-          summary: "Extract ranked sign-in / verification / magic-link URLs from recent emails",
+          summary: "Extract ranked sign-in / verification / magic-link URLs (supports up to 25s long-poll via wait_ms)",
           security: [{ AgentBearerAuth: [] }],
           parameters: [
             { name: "prefix", in: "query", schema: { type: "string" } },
             { name: "since_minutes", in: "query", schema: { type: "integer", default: 30 } },
+            { name: "since_ms", in: "query", schema: { type: "integer" } },
+            { name: "wait_ms", in: "query", schema: { type: "integer", minimum: 0, maximum: 25000, default: 0 } },
           ],
-          responses: { "200": { description: "Ranked action links" } },
+          responses: { "200": { description: "Ranked action links with safety flags" } },
+        },
+      },
+      "/agent/wait": {
+        get: {
+          operationId: "waitForVerification",
+          summary: "Combined long-poll waiting for the newest OTP code or verification/magic link within token scope",
+          security: [{ AgentBearerAuth: [] }],
+          parameters: [
+            { name: "prefix", in: "query", schema: { type: "string" } },
+            { name: "since_minutes", in: "query", schema: { type: "integer", default: 10 } },
+            { name: "since_ms", in: "query", schema: { type: "integer" } },
+            { name: "wait_ms", in: "query", schema: { type: "integer", minimum: 0, maximum: 25000, default: 0 } },
+          ],
+          responses: { "200": { description: "Verification result (otp, primary_link, action_links, safety flags)" } },
         },
       },
       "/agent/send": {

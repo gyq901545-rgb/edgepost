@@ -6,3 +6,5 @@ wrangler.toml
 .DS_Store
 dist/
 wrangler.prod.toml
+wrangler.*.toml
+!wrangler.toml.example
