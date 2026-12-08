@@ -102,7 +102,8 @@ test("provisionDomain automates MX/SPF, Catch-all, Resend DKIM/SPF/DMARC, verify
   });
 
   assert.equal(report.ok, true);
-  assert.equal(report.warnings.length, 0);
+  assert.equal(report.warnings.length, 1);
+  assert.match(report.warnings[0], /Zone -> Zone Settings -> Edit/);
 
   // Verify 3 Cloudflare MX records created (proxied=false)
   const mxCreates = calls.filter((c) => c.method === "POST" && c.url.endsWith("/dns_records") && c.body.type === "MX");

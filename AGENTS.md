@@ -21,6 +21,7 @@ npm run init -- --yes --json
 - `Account` → `Workers Scripts` → `Edit` (deploy Worker + attach Custom Domain)
 - `Account` → `D1` → `Edit` (create D1 database)
 - `Zone` → `DNS` → `Edit` (upsert MX, SPF, DKIM, DMARC)
+- `Zone` → `Zone Settings` → `Edit` (enable Cloudflare Email Routing master switch on a new zone)
 - `Zone` → `Email Routing Rules` → `Edit` (bind Catch-all → Worker)
 - *(Optional)* `Account` → `Email Routing Addresses` → `Edit` (manage forwarding addresses)
 

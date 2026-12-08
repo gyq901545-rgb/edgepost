@@ -15,6 +15,7 @@
  *
  * Required temporary Cloudflare API Token permissions (revoke after setup):
  *   - Zone → DNS → Edit
+ *   - Zone → Zone Settings → Edit (required by Cloudflare to enable Email Routing on a new zone)
  *   - Zone → Email Routing Rules → Edit
  *   - Account → Workers Scripts → Edit (for Custom Domain attachment)
  */
@@ -300,6 +301,10 @@ export async function provisionDomain(opts) {
         if (refreshed.ok && Array.isArray(refreshed.result)) {
           existingDns = refreshed.result;
         }
+      } else {
+        warnings.push(
+          `Cloudflare Email Routing master switch could not be enabled via API (HTTP ${en.status}). Add "Zone -> Zone Settings -> Edit" to your API token (or click "Enable Email Routing" once in Cloudflare Dashboard) — raw MX records alone will bounce inbound mail until Email Routing is enabled.`
+        );
       }
     }
     if (!enabledViaApi) {

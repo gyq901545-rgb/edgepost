@@ -94,7 +94,7 @@ npm install
 npm run init         # interactive: D1 (+R2), wrangler.toml, secrets, deploy + optional Cloudflare API auto-setup
 ```
 
-**Zero-click / AI agent mode (`--yes`)**: pass a temporary `CLOUDFLARE_API_TOKEN` (with `Zone → DNS:Edit`, `Zone → Email Routing Rules:Edit`, `Account → Workers Scripts:Edit` + `D1:Edit`) and EdgePost automatically creates D1, deploys the Worker, adds Cloudflare MX/SPF, binds Catch-all → Worker, creates/verifies the Resend domain with DKIM/SPF/DMARC DNS records, and attaches an optional Custom Domain:
+**Zero-click / AI agent mode (`--yes`)**: pass a temporary `CLOUDFLARE_API_TOKEN` (with `Zone → DNS:Edit`, `Zone → Zone Settings:Edit`, `Zone → Email Routing Rules:Edit`, `Account → Workers Scripts:Edit` + `D1:Edit`) and EdgePost automatically creates D1, deploys the Worker, adds Cloudflare MX/SPF, binds Catch-all → Worker, creates/verifies the Resend domain with DKIM/SPF/DMARC DNS records, and attaches an optional Custom Domain:
 
 ```bash
 MAIL_DOMAIN=example.com \
