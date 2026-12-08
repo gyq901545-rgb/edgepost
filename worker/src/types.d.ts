@@ -68,6 +68,7 @@ export interface EdgePostEnv {
   MAIL_PROVIDER?: string;
   MAIL_PROVIDER_FALLBACK?: string;
   ENABLE_TRANSLATE?: string;
+  ALLOW_GOOGLE_TRANSLATE_FALLBACK?: string;
   MULTI_USER?: string;
   USERS_JSON?: string;
   WEB_PASSWORD?: string;
@@ -126,6 +127,7 @@ export interface EdgePostConfig {
   provider: string;
   r2: boolean;
   translateEnabled: boolean;
+  allowGoogleTranslateFallback?: boolean;
   multiUser: boolean;
   users: UserConfigEntry[];
   agent: {

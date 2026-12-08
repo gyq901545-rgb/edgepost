@@ -158,7 +158,8 @@ test("Rendered Webmail UI ships 1-second incremental ETag polling", async () => 
   assert.equal(res.status, 200);
   const html = await res.text();
   assert.match(html, /const POLL_MS = 1000;/);
+  assert.match(html, /POLL_BACKOFF_TIERS/);
   assert.match(html, /If-None-Match/);
-  assert.match(html, /1秒刷新/);
+  assert.match(html, /1s智能刷新/);
   db.close();
 });

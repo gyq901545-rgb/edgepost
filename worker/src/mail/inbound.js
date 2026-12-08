@@ -126,63 +126,20 @@ export async function handleInboundEmail(message, env, ctx, cfg) {
     }
   } catch {}
 
-  let forwardedTo = "";
-  let forwardError = "";
   const targets = cfg.forwardTargets;
-
   const skipReason = ruleSkipForward || shouldSkipForward(recipient, sender, parsed.headers, message.headers, targets);
-  if (skipReason) {
-    forwardedTo = `skip:${skipReason}`;
-  } else {
-    for (const target of targets) {
-      try {
-        await message.forward(target);
-        forwardedTo = target;
-        forwardError = "";
-        break;
-      } catch (err) {
-        forwardError = `${target}: ${String(err?.message || err)}`.slice(0, 300);
-      }
-    }
-  }
+  let forwardedTo = skipReason ? `skip:${skipReason}` : "";
+  let forwardError = "";
 
-  let subjectZh = "";
-  let snippetZh = "";
-  let textZh = "";
-  let htmlZh = "";
-  let detectedLang = "";
-  const docHint = detectSourceLang(`${subject}\n${textBody.slice(0, 1200)}`);
-  if (!aliasBlocked && folder !== "spam") {
-    try {
-      if (needsTranslation(subject)) {
-        const sr = await translatePlainText(subject, "zh-CN", env, docHint);
-        subjectZh = (sr.text || "").slice(0, 500);
-        if (sr.lang) detectedLang = sr.lang;
-      }
-      if (needsTranslation(textBody)) {
-        const tr = await translatePlainText(textBody, "zh-CN", env, docHint);
-        textZh = (tr.text || "").slice(0, 36000);
-        snippetZh = textZh.slice(0, 500);
-        if (!detectedLang && tr.lang) detectedLang = tr.lang;
-      }
-      if (htmlBody && needsTranslation(htmlAsText || textBody)) {
-        const hr = await translateHtmlPreservingStructure(htmlBody, "zh-CN", env, docHint);
-        htmlZh = (hr.html || "").slice(0, 200000);
-        if (!detectedLang && hr.lang) detectedLang = hr.lang;
-      }
-      const lr = await translateActionLinkLabels(links, env, docHint);
-      if (lr.changed) links = lr.links;
-    } catch {
-      // Never block inbound email storage if translation service is transiently unavailable
-    }
-  }
-  const linksJson = JSON.stringify(links).slice(0, 24000);
+  // Persist raw email + attachments FIRST so downstream forwarding, AI translation,
+  // or webhook timeouts can never lose an inbound message.
+  const initialLinksJson = JSON.stringify(links).slice(0, 24000);
   const labelsJson = JSON.stringify([...labelsSet]).slice(0, 1000);
   const trashedAt = folder === "trash" ? nowMs : 0;
 
   const insertRes = await env.MAIL_DB.prepare(
     `INSERT INTO inbound_emails (recipient, sender, subject, text_body, html_body, links_json, otp_code, subject_zh, snippet_zh, text_zh, html_zh, detected_lang, is_starred, folder, trashed_at, labels_json, auth_status, raw_headers, message_id, in_reply_to, references_hdr, thread_key, attachment_count, forwarded_to, forward_error, received_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+     VALUES (?, ?, ?, ?, ?, ?, ?, '', '', '', '', '', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', ?)`
   )
     .bind(
       recipient,
@@ -190,13 +147,8 @@ export async function handleInboundEmail(message, env, ctx, cfg) {
       subject,
       textBody,
       htmlBody,
-      linksJson,
+      initialLinksJson,
       otpCode,
-      subjectZh,
-      snippetZh,
-      textZh,
-      htmlZh,
-      detectedLang.slice(0, 24),
       isStarred,
       folder,
       trashedAt,
@@ -209,7 +161,6 @@ export async function handleInboundEmail(message, env, ctx, cfg) {
       threadKey.slice(0, 300),
       regularAttachmentCount,
       forwardedTo,
-      forwardError,
       nowMs
     )
     .run();
@@ -230,11 +181,84 @@ export async function handleInboundEmail(message, env, ctx, cfg) {
     }
   }
 
-  // Async push notification (Telegram / Webhook) for non-spam, non-trash inbound mail
+  // Forward copy AFTER durable persistence (only when not skipped by rules/loop guard)
+  if (!skipReason && targets.length) {
+    for (const target of targets) {
+      try {
+        await message.forward(target);
+        forwardedTo = target;
+        forwardError = "";
+        break;
+      } catch (err) {
+        forwardError = `${target}: ${String(err?.message || err)}`.slice(0, 300);
+      }
+    }
+    if (insertedEmailId > 0 && (forwardedTo || forwardError)) {
+      try {
+        await env.MAIL_DB.prepare(`UPDATE inbound_emails SET forwarded_to = ?, forward_error = ? WHERE id = ?`)
+          .bind(forwardedTo, forwardError, insertedEmailId)
+          .run();
+      } catch {}
+    }
+  }
+
+  // Post-persistence enrichment & async fan-out (optional translation, push notifications, Agent Webhook)
   if (insertedEmailId > 0 && folder !== "spam" && folder !== "trash" && !aliasBlocked) {
-    const actionLinks = links.filter((l) => l && l.is_action);
-    const primaryLink = actionLinks[0]?.url || links[0]?.url || "";
-    const notifyTask = (async () => {
+    const postPersistTask = (async () => {
+      let subjectZh = "";
+      let snippetZh = "";
+      let textZh = "";
+      let htmlZh = "";
+      let detectedLang = "";
+
+      if (cfg.translateEnabled) {
+        try {
+          const docHint = detectSourceLang(`${subject}\n${textBody.slice(0, 1200)}`);
+          if (needsTranslation(subject)) {
+            const sr = await translatePlainText(subject, "zh-CN", env, docHint);
+            subjectZh = (sr.text || "").slice(0, 500);
+            if (sr.lang) detectedLang = sr.lang;
+          }
+          if (needsTranslation(textBody)) {
+            const tr = await translatePlainText(textBody, "zh-CN", env, docHint);
+            textZh = (tr.text || "").slice(0, 36000);
+            snippetZh = textZh.slice(0, 500);
+            if (!detectedLang && tr.lang) detectedLang = tr.lang;
+          }
+          if (htmlBody && needsTranslation(htmlAsText || textBody)) {
+            const hr = await translateHtmlPreservingStructure(htmlBody, "zh-CN", env, docHint);
+            htmlZh = (hr.html || "").slice(0, 200000);
+            if (!detectedLang && hr.lang) detectedLang = hr.lang;
+          }
+          const lr = await translateActionLinkLabels(links, env, docHint);
+          if (lr.changed) links = lr.links;
+
+          if (subjectZh || textZh || htmlZh || lr.changed) {
+            await env.MAIL_DB.prepare(
+              `UPDATE inbound_emails
+               SET subject_zh = ?, snippet_zh = ?, text_zh = ?, html_zh = ?, links_json = ?, detected_lang = ?
+               WHERE id = ?`
+            )
+              .bind(
+                subjectZh,
+                snippetZh,
+                textZh,
+                htmlZh,
+                JSON.stringify(links).slice(0, 24000),
+                detectedLang.slice(0, 24),
+                insertedEmailId
+              )
+              .run();
+            await bumpMailboxVersion(env.MAIL_DB);
+          }
+        } catch {
+          // Never fail mail ingestion when translation is unavailable
+        }
+      }
+
+      const actionLinks = links.filter((l) => l && l.is_action);
+      const primaryLink = actionLinks[0]?.url || links[0]?.url || "";
+
       try {
         const settings = await loadSettingsMap(env.MAIL_DB);
         if (settings.notify_tg_enabled === "1" || settings.notify_webhook_enabled === "1") {
@@ -251,32 +275,29 @@ export async function handleInboundEmail(message, env, ctx, cfg) {
           });
         }
       } catch {}
-    })();
-    if (ctx && typeof ctx.waitUntil === "function") {
-      ctx.waitUntil(notifyTask);
-    } else {
-      await notifyTask;
-    }
-  }
 
-  // Agent event webhook: wake external agents immediately instead of polling.
-  if (cfg.agent.webhookUrl && insertedEmailId > 0 && folder !== "spam" && folder !== "trash" && !aliasBlocked) {
-    const actionLinks = links.filter((l) => l && l.is_action);
-    const evtTask = dispatchAgentWebhook(cfg, {
-      id: insertedEmailId,
-      recipient,
-      sender,
-      subject,
-      subject_zh: subjectZh,
-      text_body: textBody,
-      html_body: htmlBody,
-      otp_code: otpCode,
-      primary_link: actionLinks[0]?.url || links[0]?.url || "",
-      action_links: actionLinks.slice(0, 8),
-      attachment_count: regularAttachmentCount,
-      received_at: nowMs,
-    }).catch(() => {});
-    if (ctx && typeof ctx.waitUntil === "function") ctx.waitUntil(evtTask);
-    else await evtTask;
+      if (cfg.agent.webhookUrl) {
+        await dispatchAgentWebhook(cfg, {
+          id: insertedEmailId,
+          recipient,
+          sender,
+          subject,
+          subject_zh: subjectZh,
+          text_body: textBody,
+          html_body: htmlBody,
+          otp_code: otpCode,
+          primary_link: primaryLink,
+          action_links: actionLinks.slice(0, 8),
+          attachment_count: regularAttachmentCount,
+          received_at: nowMs,
+        }).catch(() => {});
+      }
+    })();
+
+    if (ctx && typeof ctx.waitUntil === "function") {
+      ctx.waitUntil(postPersistTask);
+    } else {
+      await postPersistTask;
+    }
   }
 }

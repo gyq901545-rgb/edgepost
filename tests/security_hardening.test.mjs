@@ -1,7 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import worker from "../worker/src/index.js";
-import { loadConfig } from "../worker/src/config.js";
+import { EDGEPOST_VERSION, loadConfig } from "../worker/src/config.js";
 import { ensureSchema } from "../worker/src/db/schema.js";
 import { runScheduledMaintenance } from "../worker/src/db/maintenance.js";
 import { createToken, verifyToken, buildPrefixSqlClause } from "../worker/src/agent/tokens.js";
@@ -640,6 +641,230 @@ test("POST /send and buildRawMime block reserved headers and strip CRLF injectio
   assert.equal(headerLines.some((l) => /^bcc:/i.test(l)), false, "raw MIME must never contain injected Bcc header line");
   assert.equal(headerLines.some((l) => /^return-path:/i.test(l)), false, "raw MIME must block reserved Return-Path header");
   assert.equal(headerLines.some((l) => /^X-Safe: val1 Bcc: injected@evil\.com$/.test(l)), true);
+
+  db.close();
+});
+
+test("ENABLE_TRANSLATE=0 and missing AI never leak email content to translate.googleapis.com", async () => {
+  const db = createMockD1();
+  const env = makeBaseEnv(db, { ENABLE_TRANSLATE: "0" });
+  const origFetch = globalThis.fetch;
+  const externalCalls = [];
+  globalThis.fetch = async (url) => {
+    externalCalls.push(String(url));
+    return new Response("should not be called", { status: 500 });
+  };
+
+  try {
+    const rawMime = [
+      "From: Alice <alice@sender.test>",
+      "To: bot@example.com",
+      "Subject: Confidential legal contract",
+      'Content-Type: text/plain; charset="utf-8"',
+      "",
+      "Private email content that must never be sent to Google Translate.",
+    ].join("\r\n");
+
+    await worker.email(
+      {
+        from: "alice@sender.test",
+        to: "bot@example.com",
+        headers: new Headers({ from: "alice@sender.test", to: "bot@example.com", subject: "Confidential legal contract" }),
+        raw: rawMime,
+        async forward() {},
+      },
+      env
+    );
+
+    const row = await db.prepare(`SELECT id, subject_zh, text_zh FROM inbound_emails LIMIT 1`).first();
+    assert.ok(row, "inbound email must be stored");
+    assert.equal(row.subject_zh, "");
+    assert.equal(row.text_zh, "");
+    assert.equal(externalCalls.length, 0, "zero external translation calls allowed when ENABLE_TRANSLATE=0");
+
+    // Manual /translate/:id and /translate-batch also refuse external calls when disabled
+    const tOne = await worker.fetch(
+      new Request(`https://mail.example.com/translate/${row.id}`, {
+        method: "POST",
+        headers: { Authorization: "Bearer admin-secret-token", "Content-Type": "application/json" },
+        body: JSON.stringify({ force: true }),
+      }),
+      env
+    );
+    assert.equal(tOne.status, 503);
+
+    const tBatch = await worker.fetch(
+      new Request("https://mail.example.com/translate-batch", {
+        method: "POST",
+        headers: { Authorization: "Bearer admin-secret-token", "Content-Type": "application/json" },
+        body: JSON.stringify({ ids: [row.id] }),
+      }),
+      env
+    );
+    assert.equal(tBatch.status, 200);
+    const tBatchJson = await tBatch.json();
+    assert.equal(tBatchJson.disabled, true);
+    assert.equal(externalCalls.length, 0, "translate endpoints must never call Google when disabled");
+  } finally {
+    globalThis.fetch = origFetch;
+    db.close();
+  }
+});
+
+test("inbound email() persists email to D1 BEFORE downstream forwarding or AI translation runs", async () => {
+  const db = createMockD1();
+  let dbCountWhenForwardRan = 0;
+  let waitUntilTasks = [];
+  const env = makeBaseEnv(db, {
+    FORWARD_TARGETS: "backup@external.test",
+    ENABLE_TRANSLATE: "1",
+    AI: {
+      async run() {
+        throw new Error("simulated Workers AI outage");
+      },
+    },
+  });
+
+  const rawMime = [
+    "From: Billing <billing@vendor.test>",
+    "To: finance@example.com",
+    "Subject: Invoice #9921",
+    'Content-Type: text/plain; charset="utf-8"',
+    "",
+    "Please find your monthly invoice attached.",
+  ].join("\r\n");
+
+  await worker.email(
+    {
+      from: "billing@vendor.test",
+      to: "finance@example.com",
+      headers: new Headers({ from: "billing@vendor.test", to: "finance@example.com", subject: "Invoice #9921" }),
+      raw: rawMime,
+      async forward() {
+        const cnt = await db.prepare(`SELECT COUNT(*) AS c FROM inbound_emails`).first();
+        dbCountWhenForwardRan = Number(cnt?.c || 0);
+        throw new Error("forward rejected");
+      },
+    },
+    env,
+    {
+      waitUntil(p) {
+        waitUntilTasks.push(p);
+      },
+    }
+  );
+
+  // Even BEFORE waitUntil enrichment resolves (and despite forward & AI failing), email is already in D1
+  assert.equal(dbCountWhenForwardRan, 1, "email must be persisted in D1 before message.forward() is invoked");
+  await Promise.all(waitUntilTasks);
+  const stored = await db.prepare(`SELECT subject, forward_error FROM inbound_emails LIMIT 1`).first();
+  assert.equal(stored.subject, "Invoice #9921");
+  assert.match(stored.forward_error, /forward rejected/);
+
+  db.close();
+});
+
+test("rotating WEB_PASSWORD or USERS_JSON password immediately invalidates old session cookies", async () => {
+  const db = createMockD1();
+
+  // 1) Single-user mode: rotate WEB_PASSWORD
+  const envV1 = makeBaseEnv(db, { WEB_PASSWORD: "old-password-1" });
+  const loginRes = await worker.fetch(
+    new Request("https://mail.example.com/ui/login", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "CF-Connecting-IP": "198.51.100.1" },
+      body: JSON.stringify({ password: "old-password-1" }),
+    }),
+    envV1
+  );
+  assert.equal(loginRes.status, 200);
+  const cookie = (loginRes.headers.get("set-cookie") || "").split(";")[0];
+  assert.match(cookie, /^edgepost_session=v3\./);
+
+  // Valid before rotation
+  const okBefore = await worker.fetch(
+    new Request("https://mail.example.com/inbox", { headers: { Cookie: cookie } }),
+    envV1
+  );
+  assert.equal(okBefore.status, 200);
+
+  // Immediately rejected after WEB_PASSWORD changes (even with same SESSION_SECRET)
+  const envV2 = makeBaseEnv(db, { WEB_PASSWORD: "rotated-password-2" });
+  const deniedAfter = await worker.fetch(
+    new Request("https://mail.example.com/inbox", { headers: { Cookie: cookie } }),
+    envV2
+  );
+  assert.equal(deniedAfter.status, 401);
+
+  // 2) Multi-user mode: rotating Alice's password invalidates Alice only, not Bob
+  const multiV1 = makeBaseEnv(db, {
+    MULTI_USER: "1",
+    USERS_JSON: JSON.stringify([
+      { email: "alice@example.com", password: "alice-old", role: "user", prefixes: ["alice"] },
+      { email: "bob@example.com", password: "bob-keep", role: "user", prefixes: ["bob"] },
+    ]),
+  });
+  const loginUser = async (env, email, password) => {
+    const r = await worker.fetch(
+      new Request("https://mail.example.com/ui/login", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "CF-Connecting-IP": "198.51.100.2" },
+        body: JSON.stringify({ email, password }),
+      }),
+      env
+    );
+    return (r.headers.get("set-cookie") || "").split(";")[0];
+  };
+  const aliceCookie = await loginUser(multiV1, "alice@example.com", "alice-old");
+  const bobCookie = await loginUser(multiV1, "bob@example.com", "bob-keep");
+
+  const multiV2 = makeBaseEnv(db, {
+    MULTI_USER: "1",
+    USERS_JSON: JSON.stringify([
+      { email: "alice@example.com", password: "alice-new", role: "user", prefixes: ["alice"] },
+      { email: "bob@example.com", password: "bob-keep", role: "user", prefixes: ["bob"] },
+    ]),
+  });
+  assert.equal((await worker.fetch(new Request("https://mail.example.com/inbox", { headers: { Cookie: aliceCookie } }), multiV2)).status, 401);
+  assert.equal((await worker.fetch(new Request("https://mail.example.com/inbox", { headers: { Cookie: bobCookie } }), multiV2)).status, 200);
+
+  db.close();
+});
+
+test("Rendered Webmail UI ships adaptive backoff polling tiers and honors translateEnabled flag", async () => {
+  const db = createMockD1();
+  const env = makeBaseEnv(db, { ENABLE_TRANSLATE: "0" });
+  const html = await (await worker.fetch(new Request("https://mail.example.com/"), env)).text();
+  assert.match(html, /POLL_BACKOFF_TIERS/);
+  assert.match(html, /getCurrentPollIntervalMs/);
+  assert.match(html, /"translateEnabled":false/);
+  db.close();
+});
+
+test("package.json, EDGEPOST_VERSION, /health, /agent/openapi.json, and /mcp report one unified version", async () => {
+  const pkg = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8"));
+  assert.equal(pkg.version, EDGEPOST_VERSION);
+
+  const db = createMockD1();
+  const env = makeBaseEnv(db);
+  const health = await (await worker.fetch(new Request("https://mail.example.com/health"), env)).json();
+  assert.equal(health.version, EDGEPOST_VERSION);
+
+  const openapi = await (await worker.fetch(new Request("https://mail.example.com/agent/openapi.json"), env)).json();
+  assert.equal(openapi.info.version, EDGEPOST_VERSION);
+
+  const tok = await createToken(db, { name: "ver-check", prefixes: ["*"], perms: ["read"] });
+  const mcpInit = await (
+    await worker.fetch(
+      new Request("https://mail.example.com/mcp", {
+        method: "POST",
+        headers: { Authorization: `Bearer ${tok.token}`, "Content-Type": "application/json" },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: {} }),
+      }),
+      env
+    )
+  ).json();
+  assert.equal(mcpInit.result.serverInfo.version, EDGEPOST_VERSION);
 
   db.close();
 });

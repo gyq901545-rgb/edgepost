@@ -51,7 +51,9 @@ export function detectSourceLang(str) {
 }
 
 /**
- * Translate a short snippet using Workers AI with Google Translate fallback.
+ * Translate a short snippet using Workers AI (primary).
+ * External Google Translate fallback is strictly opt-in (`ALLOW_GOOGLE_TRANSLATE_FALLBACK=1`)
+ * and never executes when `ENABLE_TRANSLATE=0`.
  * @param {string} text
  * @param {string} [targetLang="zh-CN"]
  * @param {import("../types.js").EdgePostEnv | null} [env=null]
@@ -60,11 +62,14 @@ export function detectSourceLang(str) {
  */
 export async function googleTranslateRaw(text, targetLang = "zh-CN", env = null, hintLang = null) {
   let lastErr = null;
+  if (env && String(env.ENABLE_TRANSLATE || "1") === "0") {
+    throw new Error("translation disabled (ENABLE_TRANSLATE=0)");
+  }
   const cleanText = String(text || "").replace(/[\u00a0\u2007\u200b-\u200f\u034f\u00ad\ufeff]+/g, " ").trim();
   if (!cleanText) return { text: "", lang: "" };
   const det = hintLang || detectSourceLang(cleanText);
 
-  // 1) Primary: Cloudflare Workers AI (@cf/meta/m2m100-1.2b) — native edge, multi-lang, zero blocking
+  // 1) Primary: Cloudflare Workers AI (@cf/meta/m2m100-1.2b) — native edge, zero third-party data transfer
   if (env && env.AI) {
     try {
       const aiRes = await env.AI.run("@cf/meta/m2m100-1.2b", {
@@ -79,7 +84,12 @@ export async function googleTranslateRaw(text, targetLang = "zh-CN", env = null,
     }
   }
 
-  // 2) Fallback: Google Translate free endpoint via GET (fast timeout)
+  // 2) Opt-in external fallback: Google Translate free endpoint (NEVER used unless explicitly opted in)
+  const allowExternalFallback = Boolean(env && String(env.ALLOW_GOOGLE_TRANSLATE_FALLBACK || "0") === "1");
+  if (!allowExternalFallback) {
+    throw lastErr || new Error("Workers AI binding unavailable (set [ai] binding or opt in via ALLOW_GOOGLE_TRANSLATE_FALLBACK=1)");
+  }
+
   try {
     const qs = new URLSearchParams({
       client: "gtx",

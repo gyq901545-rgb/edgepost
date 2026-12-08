@@ -176,16 +176,33 @@ export function authenticateLogin(cfg, env, { email = "", password = "" } = {}) 
   return { ok: true, user: { email: "admin", role: "admin", prefixes: ["*"] } };
 }
 
-export async function signSessionCookie(user, env, ts = Math.floor(Date.now() / 1000)) {
+async function sha256Short(text) {
+  const buf = await crypto.subtle.digest("SHA-256", enc.encode(String(text || "")));
+  return [...new Uint8Array(buf)].slice(0, 8).map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+function resolveUserPassword(cfg, env, email) {
+  const lower = String(email || "").trim().toLowerCase();
+  if (cfg && isMultiUserEnabled(cfg)) {
+    const found = cfg.users.find((u) => String(u.email || "").toLowerCase() === lower);
+    return found ? String(found.password || "") : "";
+  }
+  return lower === "admin" ? String(env?.WEB_PASSWORD || "").trim() : "";
+}
+
+export async function signSessionCookie(user, env, ts = Math.floor(Date.now() / 1000), cfg = null) {
   const secret = env.SESSION_SECRET || env.MAIL_API_TOKEN || "";
   const email = String(user?.email || "admin").toLowerCase();
   const b64Email = toBase64Url(email);
-  const sig = await hmacHex(secret, `edgepost:v2:${ts}:${email}`);
-  return `v2.${ts}.${b64Email}.${sig}`;
+  const currentPw = resolveUserPassword(cfg, env, email);
+  const pwFp = await sha256Short(currentPw);
+  const sig = await hmacHex(secret, `edgepost:v3:${ts}:${email}:${pwFp}`);
+  return `v3.${ts}.${b64Email}.${sig}`;
 }
 
 /**
- * Verify HMAC-signed session cookie and resolve the current user.
+ * Verify HMAC-signed session cookie (bound to current password fingerprint so rotating
+ * WEB_PASSWORD or USERS_JSON immediately revokes old sessions) and resolve the current user.
  * @param {Request} request
  * @param {import("./types.js").EdgePostEnv} env
  * @param {import("./types.js").EdgePostConfig} cfg
@@ -206,14 +223,18 @@ export async function verifySessionCookie(request, env, cfg) {
   if (!val) return null;
 
   const segs = val.split(".");
-  if (segs.length !== 4 || segs[0] !== "v2") return null;
+  if (segs.length !== 4 || segs[0] !== "v3") return null;
   const [, tsStr, b64Email, sig] = segs;
   if (!/^\d+$/.test(tsStr)) return null;
   const ts = Number(tsStr);
   if (Math.abs(Math.floor(Date.now() / 1000) - ts) > 35 * 86400) return null;
   const email = fromBase64Url(b64Email).toLowerCase();
   if (!email) return null;
-  const expected = await hmacHex(secret, `edgepost:v2:${ts}:${email}`);
+
+  const currentPw = resolveUserPassword(cfg, env, email);
+  if (!currentPw) return null;
+  const pwFp = await sha256Short(currentPw);
+  const expected = await hmacHex(secret, `edgepost:v3:${ts}:${email}:${pwFp}`);
   if (!timingSafeEqual(sig, expected)) return null;
 
   if (isMultiUserEnabled(cfg)) {

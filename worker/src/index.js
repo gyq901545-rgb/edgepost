@@ -7,7 +7,7 @@
  *   - `scheduled()` Cron Trigger retention & maintenance (`db/maintenance.js`)
  */
 import { renderIndexHtml } from "./generated/web.js";
-import { loadConfig } from "./config.js";
+import { EDGEPOST_VERSION, loadConfig } from "./config.js";
 import { sendEmail, providerStatus } from "./providers/index.js";
 import { handleAgentRoute } from "./agent/routes.js";
 import { handleHostedMcpRequest } from "./agent/mcp.js";
@@ -86,6 +86,7 @@ export default {
           provider: cfg.provider,
           maxAttachmentMb: Math.round(cfg.limits.maxBytesPerAtt / 1024 / 1024),
           aiEnabled: Boolean(env.AI),
+          translateEnabled: cfg.translateEnabled,
         }),
         { headers: { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" } }
       );
@@ -113,7 +114,7 @@ export default {
           {
             ok: !cfg.invalid,
             service: "edgepost",
-            version: "1.2.0",
+            version: EDGEPOST_VERSION,
             domain: cfg.domain || null,
             domains: cfg.domains,
             error: cfg.invalid ? cfg.error : undefined,
@@ -136,7 +137,7 @@ export default {
         {
           ok: !cfg.invalid,
           service: "edgepost",
-          version: "1.2.0",
+          version: EDGEPOST_VERSION,
           ...(cfg.invalid ? { error: "misconfigured" } : {}),
         },
         { headers: { "Cache-Control": "no-store" } }
@@ -188,7 +189,7 @@ export default {
       if (env.MAIL_DB) {
         await clearLoginFailures(env.MAIL_DB, clientIp);
       }
-      const tok = await signSessionCookie(authRes.user, env);
+      const tok = await signSessionCookie(authRes.user, env, undefined, cfg);
       return Response.json(
         { ok: true, user: authRes.user },
         {

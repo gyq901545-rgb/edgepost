@@ -9,7 +9,7 @@ No server, no port 25, no IMAP. One Worker, one D1 database, MIT licensed.
 [![CI](https://github.com/gyq901545-rgb/edgepost/actions/workflows/ci.yml/badge.svg)](https://github.com/gyq901545-rgb/edgepost/actions/workflows/ci.yml)
 [![Deploy to Cloudflare](https://img.shields.io/badge/deploy-Cloudflare%20Workers-f38020?style=flat-square)](https://workers.cloudflare.com/)
 [![License](https://img.shields.io/badge/license-MIT-blue?style=flat-square)](./LICENSE)
-[![Tests](https://img.shields.io/badge/tests-77%20passing-brightgreen?style=flat-square)](#-development)
+[![Tests](https://img.shields.io/badge/tests-82%20passing-brightgreen?style=flat-square)](#-development)
 
 </div>
 
@@ -41,11 +41,11 @@ prompt-injection sanitizing, and a bundled MCP server.
 - 5-second undo send, scheduled send, forward with original attachments
 - Filter rules (wildcard sender / alias / subject → label, archive, spam, drop forward)
 - Alias ledger with one-click **block** (kill a leaked alias without touching the rest)
-- Attachments up to 12 MB (D1 chunked) or **25 MB** with R2, inline `cid:` images
-- Privacy: remote tracking pixels blocked by default, sandboxed HTML viewer
+- Attachments up to **12 MB/file** (D1 chunked) or **18 MB/file** with R2 (within Cloudflare Email Routing's **25 MiB raw MIME message limit** after ~33% Base64 overhead), inline `cid:` images
+- Privacy: remote tracking pixels blocked by default, sandboxed HTML viewer, **zero silent third-party translation leaks** (`ENABLE_TRANSLATE=0` enforced; Google Translate fallback is opt-in only)
 - SPF/DKIM/DMARC verification, raw headers, standard `.eml` export
 - Workers AI assistant: multilingual auto-translate to Chinese + **one-click AI summary & human-confirmed reply draft** (pre-sanitized against prompt injection)
-- PWA, dark mode, Gmail-style keyboard shortcuts, **1-second incremental refresh** (`mailbox_state` + `ETag` / `304 Not Modified` + `BroadcastChannel` cross-tab poll coalescing)
+- PWA, dark mode, Gmail-style keyboard shortcuts, **adaptive 1-second incremental refresh** (`1s` active → `5s / 15s / 30s` idle backoff + `mailbox_state` / `ETag` / `304 Not Modified` + `BroadcastChannel` cross-tab poll coalescing)
 - Outbound via **Cloudflare native `send_email`** or Resend / Brevo / Mailgun / SES / SMTP2GO with automatic fallback
 - Instant push notifications: Telegram Bot + **auto-adapted Webhook** (Feishu/Lark, DingTalk, WeCom, Discord, Bark, ntfy, Slack, or generic JSON)
 - Optional auto-forward copy to Gmail / Proton (with loop protection)
@@ -221,7 +221,7 @@ scripts/build.mjs     # inlines web/ into the Worker
 scripts/init.mjs      # interactive + --yes non-interactive setup wizard
 scripts/provision.mjs # zero-click Cloudflare Email Routing / DNS / Resend / Custom Domain API
 mcp/server.mjs        # MCP stdio server
-tests/                # 77 tests: MIME/GBK/CID, sanitizer, Cron purge, doctor/provisioner, providers, Remote MCP, idempotent send, 304 sync, webhooks, security hardening, multi-user/R2
+tests/                # 82 tests: MIME/GBK/CID, sanitizer, persist-first inbound, Cron purge, doctor/provisioner, providers, Remote MCP, idempotent send, 304 sync, webhooks, security hardening, multi-user/R2
 ```
 
 ```bash
@@ -229,7 +229,7 @@ npm run build         # inline web/ → worker/src/generated/web.js
 npm run dev           # wrangler dev (local D1)
 npm run check         # node --check across scripts & worker modules
 npm run typecheck     # tsc --noEmit (JSDoc static type check)
-npm test              # build + node --test (77 tests)
+npm test              # build + node --test (82 tests)
 npm run provision     # standalone Cloudflare DNS + Email Routing + Resend provisioner (--dry-run supported)
 npm run deploy        # build + wrangler deploy
 ```
@@ -257,14 +257,14 @@ MIT © contributors. Not affiliated with Cloudflare, Resend or any provider.
 
 | Area | Evidence |
 | :--- | :--- |
-| Unit & SQLite integration tests | `npm test` → **51/51 pass** (MIME/GBK/CID/RFC2231 fixtures, `HTMLRewriter`/state-machine sanitizer, Cron retention + R2 cascade, Cloudflare+Resend provisioner + live-conflict guard, config, 5 providers incl. SES UTF-8, Agent API prefix/expiry/rate-limit/revoke, multi-user isolation, R2 + D1 chunked attachment roundtrip) |
-| Static type check | `npm run typecheck` (`tsc --noEmit` + `checkJs`) → **0 errors** across all Worker modules |
-| Clean-room reproduction | Ran on a fresh 4 vCPU / 8 GiB box (`git clone` → `node scripts/build.mjs` → `node --test`) → **31/31 pass, 0 npm deps** |
-| Local Worker run | `wrangler dev` real D1: login, inbox schema bootstrap, alias ledger, advanced search, agent token CRUD all 200 |
-| Live Cloudflare deploy | `wrangler deploy` → 329 KiB (75 KiB gzip), Worker live, `/`, `/health`, `/manifest.webmanifest`, `/ui/login` all 200 |
-| Real outbound mail | `POST /agent/send` → Resend accepted, returned message id `01a25704-…` |
-| MCP end-to-end | `initialize` → `tools/list` (5 tools) → `tools/call` over stdio against a live token |
-| Inbound email pipeline | Covered by MIME unit tests; end-to-end catch-all delivery requires pointing your own domain's Email Routing at this Worker (see Quick start step 3) — not exercised against a live domain in this repo |
+| Unit & SQLite integration tests | `npm test` + GitHub Actions CI (Node 22 & 24) → **82/82 pass** (MIME/GBK/CID/RFC2231 fixtures, `HTMLRewriter`/state-machine sanitizer, persist-first inbound + zero-leak translation switch, Cron retention + R2 cascade, doctor/provisioner, 6 providers incl. Cloudflare `send_email` & SES UTF-8, Remote MCP batch/quota, idempotent send race guard, password-bound session invalidation, multi-user isolation, R2 + D1 chunked attachments) |
+| Static type & syntax check | `npm run check && npm run typecheck` (`node --check` + `tsc --noEmit` + `checkJs`) → **0 errors** across all scripts and Worker modules |
+| Clean-room reproduction | Verified in GitHub Actions `ubuntu-latest` (`npm ci && npm run check && npm run typecheck && npm test`) and fresh Altare Go Debian VM (`npm ci`, 0 runtime deps) |
+| Local Worker & live Cloudflare deploy | `wrangler deploy` live on Cloudflare Workers; `/`, `/health` (minimal public / full admin), `/manifest.webmanifest`, `/ui/login` (IP rate-limited), `/inbox` (`ETag`/`304`), `/agent/openapi.json`, and Hosted `/mcp` verified |
+| Real outbound mail | `POST /agent/send` → Resend accepted real outbound delivery |
+| Inbound email pipeline | Covered by end-to-end `worker.email()` SQLite integration tests; live catch-all delivery requires enabling Email Routing on your own Cloudflare Zone (see `npm run doctor`) |
 
+> **Security note on `safe: true`:** Prompt-injection sanitization (`HTMLRewriter` + hidden-element stripping + instruction-pattern flagging) is defense-in-depth, **not** a trust guarantee. Treat every inbound email as untrusted data and enforce explicit prefix scopes, permissions, and human confirmation for sensitive actions.
+>
 > UI copy is Chinese-first; `BRAND_TITLE`, `BRAND_SHORT` and `DEFAULT_FROM` are configurable
-> per deployment. Full en/zh i18n lands with the B rewrite.
+> per deployment. Full en/zh i18n is planned for a future milestone.

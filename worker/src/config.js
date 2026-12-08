@@ -6,7 +6,11 @@
  * Self-hosters only need to set MAIL_DOMAIN + one provider key to get going.
  */
 
+export const EDGEPOST_VERSION = "1.2.0";
+
 const DEFAULT_ATTACH_LIMITS = { maxPerEmail: 12, maxBytesPerAtt: 12 * 1024 * 1024, maxBytesPerEmail: 18 * 1024 * 1024 };
+// Cloudflare Email Routing enforces a 25 MiB raw MIME message ceiling (~18 MiB binary payload after ~33% Base64 overhead).
+const R2_DEFAULT_MAX_ATT_BYTES = 18 * 1024 * 1024;
 
 /**
  * Parse a comma-separated string into lowercase tokens.
@@ -44,6 +48,9 @@ export function loadConfig(env = {}) {
     spamDays: parseRetentionDays(env.SPAM_RETENTION_DAYS, 30),
     usageWindowMinutes: 60,
   };
+  const allowGoogleTranslateFallback = String(env.ALLOW_GOOGLE_TRANSLATE_FALLBACK || "0") === "1";
+  const translateEnabled = String(env.ENABLE_TRANSLATE || "1") !== "0" && Boolean(env.AI || allowGoogleTranslateFallback);
+
   const rawDomainList = [
     ...csv(env.MAIL_DOMAIN),
     ...csv(env.MAIL_DOMAINS),
@@ -67,7 +74,8 @@ export function loadConfig(env = {}) {
       publicBaseUrl: "",
       provider: "resend",
       r2: Boolean(env.ATTACH_BUCKET),
-      translateEnabled: Boolean(env.AI) && String(env.ENABLE_TRANSLATE || "1") !== "0",
+      translateEnabled,
+      allowGoogleTranslateFallback,
       multiUser: String(env.MULTI_USER || "0") === "1" || Boolean(env.USERS_JSON),
       users: parseUsers(env),
       agent: parseAgent(env, ""),
@@ -99,14 +107,15 @@ export function loadConfig(env = {}) {
     publicBaseUrl: String(env.PUBLIC_BASE_URL || "").replace(/\/$/, ""),
     provider: String(env.MAIL_PROVIDER || "resend").toLowerCase(),
     r2: Boolean(env.ATTACH_BUCKET),
-    translateEnabled: Boolean(env.AI) && String(env.ENABLE_TRANSLATE || "1") !== "0",
+    translateEnabled,
+    allowGoogleTranslateFallback,
     multiUser: String(env.MULTI_USER || "0") === "1" || Boolean(env.USERS_JSON),
     users: parseUsers(env),
     agent: parseAgent(env, domain),
     retention,
     limits: {
       maxPerEmail: Number(env.MAX_ATTACHMENTS_PER_EMAIL || DEFAULT_ATTACH_LIMITS.maxPerEmail),
-      maxBytesPerAtt: Number(env.MAX_ATTACHMENT_BYTES || (Boolean(env.ATTACH_BUCKET) ? 25 * 1024 * 1024 : 12 * 1024 * 1024)),
+      maxBytesPerAtt: Number(env.MAX_ATTACHMENT_BYTES || (Boolean(env.ATTACH_BUCKET) ? R2_DEFAULT_MAX_ATT_BYTES : DEFAULT_ATTACH_LIMITS.maxBytesPerAtt)),
       maxBytesPerEmail: Number(env.MAX_EMAIL_ATTACHMENT_BYTES || DEFAULT_ATTACH_LIMITS.maxBytesPerEmail),
     },
     features: baseFeatures(env),
@@ -167,7 +176,9 @@ function baseFeatures(env) {
     "html-sandbox-viewer",
     "cid-inline-images",
     "remote-image-privacy-blocker",
-    Boolean(env.AI) ? "auto-translate-multilang-zh" : "translate-disabled",
+    String(env.ENABLE_TRANSLATE || "1") !== "0" && Boolean(env.AI || String(env.ALLOW_GOOGLE_TRANSLATE_FALLBACK || "0") === "1")
+      ? "auto-translate-multilang-zh"
+      : "translate-disabled",
     "pwa-dark-mode-shortcuts",
     "agent-api-scoped-tokens",
     "agent-webhook-events",

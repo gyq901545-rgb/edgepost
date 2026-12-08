@@ -49,6 +49,7 @@ export function renderIndexHtml(cfg = {}) {
     provider: String(cfg.provider || "resend"),
     maxAttachmentMb: maxAttMb,
     aiEnabled: Boolean(cfg.aiEnabled),
+    translateEnabled: cfg.translateEnabled !== false,
   };
   return WEB_HTML_TEMPLATE.split("__BRAND_TITLE__")
     .join(title)

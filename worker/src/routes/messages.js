@@ -461,6 +461,12 @@ export async function handleMessageRoutes(ctx) {
   }
 
   if (request.method === "POST" && path.startsWith("/translate/")) {
+    if (!cfg.translateEnabled) {
+      return Response.json(
+        { ok: false, error: "翻译功能未启用（请绑定 Workers AI 且勿设置 ENABLE_TRANSLATE=0）" },
+        { status: 503 }
+      );
+    }
     const id = parsePositiveInt(path.slice("/translate/".length));
     if (id === null) return Response.json({ ok: false, error: "invalid id" }, { status: 400 });
     const body = await readJsonBody(request);
@@ -487,6 +493,9 @@ export async function handleMessageRoutes(ctx) {
   }
 
   if (request.method === "POST" && path === "/translate-batch") {
+    if (!cfg.translateEnabled) {
+      return Response.json({ ok: true, disabled: true, results: {} });
+    }
     const body = await readJsonBody(request);
     const force = Boolean(body.force);
     const ids = parseIdList(body.ids, 15);

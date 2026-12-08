@@ -6,6 +6,7 @@
  * — zero local Node installation, full per-prefix scope isolation, rate-limiting,
  * prompt-injection sanitization, idempotent send, and threaded reply support.
  */
+import { EDGEPOST_VERSION } from "../config.js";
 import { verifyToken, consumeTokenQuota } from "./tokens.js";
 import { executeAgentSend, queryAgentLatest, queryAgentLinks, queryAgentOtp, readAgentMessage } from "./routes.js";
 
@@ -121,7 +122,7 @@ async function handleSingleRpc(msg, { db, identity, cfg, sendMail, headerIdemKey
       result: {
         protocolVersion: params?.protocolVersion || "2025-03-26",
         capabilities: { tools: {} },
-        serverInfo: { name: "edgepost-remote-mcp", version: "1.2.0" },
+        serverInfo: { name: "edgepost-remote-mcp", version: EDGEPOST_VERSION },
       },
     };
   }

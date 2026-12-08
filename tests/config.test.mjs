@@ -26,7 +26,8 @@ test("attachment limits follow R2 availability", () => {
   const noR2 = loadConfig({ MAIL_DOMAIN: "a.io" });
   assert.equal(noR2.limits.maxBytesPerAtt, 12 * 1024 * 1024);
   const withR2 = loadConfig({ MAIL_DOMAIN: "a.io", ATTACH_BUCKET: {} });
-  assert.equal(withR2.limits.maxBytesPerAtt, 25 * 1024 * 1024);
+  assert.equal(withR2.limits.maxBytesPerAtt, 18 * 1024 * 1024);
+  assert.equal(withR2.limits.maxBytesPerEmail, 18 * 1024 * 1024);
   assert.equal(withR2.r2, true);
 });
 
@@ -49,7 +50,11 @@ test("provider status reports missing credentials per adapter", () => {
   assert.deepEqual(ses.missing, PROVIDER_ENV_MAP.ses);
 });
 
-test("translate feature reflects AI binding", () => {
+test("translate feature reflects AI binding and ENABLE_TRANSLATE kill switch", () => {
   assert.ok(loadConfig({ MAIL_DOMAIN: "a.io" }).features.includes("translate-disabled"));
+  assert.equal(loadConfig({ MAIL_DOMAIN: "a.io" }).translateEnabled, false);
   assert.ok(loadConfig({ MAIL_DOMAIN: "a.io", AI: {} }).features.includes("auto-translate-multilang-zh"));
+  assert.equal(loadConfig({ MAIL_DOMAIN: "a.io", AI: {} }).translateEnabled, true);
+  assert.equal(loadConfig({ MAIL_DOMAIN: "a.io", AI: {}, ENABLE_TRANSLATE: "0" }).translateEnabled, false);
+  assert.ok(loadConfig({ MAIL_DOMAIN: "a.io", AI: {}, ENABLE_TRANSLATE: "0" }).features.includes("translate-disabled"));
 });

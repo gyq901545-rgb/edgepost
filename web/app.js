@@ -6,6 +6,13 @@
     const BASE_TITLE = EP.brandTitle || document.title || "EdgePost";
     const PAGE_SIZE = 30;
     const POLL_MS = 1000;
+    const POLL_BACKOFF_TIERS = [
+      { afterMs: 0, intervalMs: POLL_MS },
+      { afterMs: 60000, intervalMs: 5000 },
+      { afterMs: 300000, intervalMs: 15000 },
+      { afterMs: 900000, intervalMs: 30000 },
+    ];
+    const EP_TRANSLATE_ENABLED = EP.translateEnabled !== false;
     const TAB_ID = "t-" + Math.random().toString(36).slice(2, 10);
     const POLL_LEADER_KEY = "edgepost_poll_leader_v1";
     const SYNC_CHANNEL = typeof BroadcastChannel === "function" ? new BroadcastChannel("edgepost_sync_v1") : null;
@@ -43,6 +50,8 @@
     let pollTimer = null;
     let pollInFlight = false;
     let lastPollAt = 0;
+    let lastActivityAt = Date.now();
+    let scheduledPollIntervalMs = POLL_MS;
 
     let userSettings = {
       default_from_prefix: "dev",
@@ -96,12 +105,30 @@
       } catch {}
     }
 
+    function getCurrentPollIntervalMs() {
+      const idleMs = Math.max(0, Date.now() - lastActivityAt);
+      let interval = POLL_MS;
+      for (const tier of POLL_BACKOFF_TIERS) {
+        if (idleMs >= tier.afterMs) interval = tier.intervalMs;
+      }
+      return interval;
+    }
+
+    function markUserActive() {
+      const prev = scheduledPollIntervalMs;
+      lastActivityAt = Date.now();
+      if (autoRefresh && pollTimer && prev > POLL_MS) {
+        startAutoPoll();
+      }
+    }
+
     function claimOrYieldPollLeader(queryStr) {
       if (!SYNC_CHANNEL) return true;
       try {
         const now = Date.now();
+        const leaseMs = Math.max(3200, getCurrentPollIntervalMs() + 2200);
         const cur = JSON.parse(localStorage.getItem(POLL_LEADER_KEY) || "null");
-        if (cur && cur.id !== TAB_ID && cur.queryKey === queryStr && now - Number(cur.ts || 0) < 3200) {
+        if (cur && cur.id !== TAB_ID && cur.queryKey === queryStr && now - Number(cur.ts || 0) < leaseMs) {
           return false;
         }
         localStorage.setItem(POLL_LEADER_KEY, JSON.stringify({ id: TAB_ID, queryKey: queryStr, ts: now }));
@@ -294,7 +321,8 @@
     function syncTopToggles() {
       $("autoTransBtn").textContent = autoTranslate ? "🌐 自动译：开" : "🌐 自动译：关";
       $("autoTransBtn").classList.toggle("btn-toggle-on", autoTranslate);
-      $("autoRefreshBtn").textContent = autoRefresh ? "⚡ 1秒刷新" : "⚡ 刷新：关";
+      const curSec = Math.round(getCurrentPollIntervalMs() / 1000);
+      $("autoRefreshBtn").textContent = autoRefresh ? ("⚡ " + curSec + "s智能刷新") : "⚡ 刷新：关";
       $("autoRefreshBtn").classList.toggle("btn-toggle-on", autoRefresh);
       $("desktopNotifBtn").textContent = desktopNotif ? "🔔 通知：开" : "🔔 通知：关";
       $("desktopNotifBtn").classList.toggle("btn-toggle-on", desktopNotif);
@@ -504,7 +532,7 @@
     }
 
     async function backfillInboxTranslations(items) {
-      if (!autoTranslate) return;
+      if (!autoTranslate || !EP_TRANSLATE_ENABLED) return;
       const missingIds = items
         .filter((it) => it.needs_translation && (!it.subject_zh || !it.snippet_zh || (it.action_link && it.action_link.label && !it.action_link.label_zh)))
         .slice(0, 8)
@@ -581,6 +609,7 @@
       backfillInboxTranslations(items);
 
       if (isBrandNew) {
+        markUserActive();
         const topMail = items[0];
         const subj = (autoTranslate && topMail.subject_zh) ? topMail.subject_zh : (topMail.subject || "新邮件");
         const otpHint = topMail.otp_code ? (" · 验证码 " + topMail.otp_code) : "";
@@ -678,16 +707,28 @@
       }
     }
 
-    function startAutoPoll() {
+    function scheduleNextPoll() {
       stopAutoPoll();
       if (!autoRefresh) return;
-      pollTimer = setInterval(() => {
-        if (document.hidden || !isFolderTab(activeTab) || $("appView").classList.contains("hidden")) return;
-        loadInbox({ silent: true });
-      }, POLL_MS);
+      const interval = getCurrentPollIntervalMs();
+      scheduledPollIntervalMs = interval;
+      if ($("autoRefreshBtn")) {
+        $("autoRefreshBtn").textContent = "⚡ " + Math.round(interval / 1000) + "s智能刷新";
+      }
+      pollTimer = setTimeout(async () => {
+        pollTimer = null;
+        if (!autoRefresh) return;
+        if (!document.hidden && isFolderTab(activeTab) && !$("appView").classList.contains("hidden")) {
+          await loadInbox({ silent: true });
+        }
+        scheduleNextPoll();
+      }, interval);
+    }
+    function startAutoPoll() {
+      scheduleNextPoll();
     }
     function stopAutoPoll() {
-      if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
+      if (pollTimer) { clearTimeout(pollTimer); pollTimer = null; }
     }
 
     async function loadSent() {
@@ -1760,20 +1801,32 @@
       autoRefresh = !autoRefresh;
       try { localStorage.setItem("edgepost_auto_refresh", autoRefresh ? "1" : "0"); } catch {}
       syncTopToggles();
-      if (autoRefresh) { startAutoPoll(); loadInbox({ silent: true }); showToast("已开启 1 秒增量自动刷新"); }
+      if (autoRefresh) { lastActivityAt = Date.now(); startAutoPoll(); loadInbox({ silent: true }); showToast("已开启自适应增量刷新（活跃 1s，空闲自动退避）"); }
       else { stopAutoPoll(); showToast("已关闭自动刷新"); }
     };
+
+    let lastActivityTrackAt = 0;
+    const onUserInteract = () => {
+      const now = Date.now();
+      if (now - lastActivityTrackAt < 2000) return;
+      lastActivityTrackAt = now;
+      markUserActive();
+    };
+    window.addEventListener("pointerdown", onUserInteract, { passive: true });
+    window.addEventListener("keydown", onUserInteract, { passive: true });
 
     document.addEventListener("visibilitychange", () => {
       if (document.hidden) {
         releasePollLeadership();
       } else {
         document.title = BASE_TITLE;
+        markUserActive();
         if (autoRefresh && isFolderTab(activeTab) && !$("appView").classList.contains("hidden") && Date.now() - lastPollAt > 400) loadInbox({ silent: true });
       }
     });
     window.addEventListener("focus", () => {
       document.title = BASE_TITLE;
+      markUserActive();
       if (autoRefresh && isFolderTab(activeTab) && !$("appView").classList.contains("hidden") && Date.now() - lastPollAt > 400) loadInbox({ silent: true });
     });
 

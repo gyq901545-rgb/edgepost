@@ -4,6 +4,8 @@
  * OpenAI Custom GPT Actions, and code generators.
  */
 
+import { EDGEPOST_VERSION } from "../config.js";
+
 /**
  * Build an OpenAPI 3.1.0 document tailored to the active EdgePost deployment.
  * @param {import("../types.js").EdgePostConfig} cfg
@@ -16,7 +18,7 @@ export function buildOpenApiSpec(cfg, baseUrl) {
     openapi: "3.1.0",
     info: {
       title: `${cfg.brandShort || "EdgePost"} Agent Mail API`,
-      version: "1.2.0",
+      version: EDGEPOST_VERSION,
       description:
         "Prefix-scoped AI agent mailbox API on Cloudflare Workers with prompt-injection sanitization (HTMLRewriter), OTP long-polling, idempotent threaded sending, and hosted Streamable HTTP MCP (/mcp).",
     },
