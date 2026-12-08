@@ -8,6 +8,11 @@
 
 const DEFAULT_ATTACH_LIMITS = { maxPerEmail: 12, maxBytesPerAtt: 12 * 1024 * 1024, maxBytesPerEmail: 18 * 1024 * 1024 };
 
+/**
+ * Parse a comma-separated string into lowercase tokens.
+ * @param {unknown} raw
+ * @returns {string[]}
+ */
 function csv(raw) {
   return String(raw || "")
     .split(",")
@@ -15,7 +20,30 @@ function csv(raw) {
     .filter(Boolean);
 }
 
+/**
+ * Parse a non-negative integer retention setting with a safe fallback.
+ * @param {unknown} raw
+ * @param {number} fallback
+ * @returns {number}
+ */
+function parseRetentionDays(raw, fallback) {
+  if (raw === undefined || raw === null || String(raw).trim() === "") return fallback;
+  const n = Number(raw);
+  if (!Number.isFinite(n) || n < 0) return fallback;
+  return Math.min(Math.trunc(n), 3650);
+}
+
+/**
+ * Load EdgePost runtime configuration from Worker environment bindings.
+ * @param {Partial<import("./types.js").EdgePostEnv>} [env={}]
+ * @returns {import("./types.js").EdgePostConfig}
+ */
 export function loadConfig(env = {}) {
+  const retention = {
+    trashDays: parseRetentionDays(env.TRASH_RETENTION_DAYS, 30),
+    spamDays: parseRetentionDays(env.SPAM_RETENTION_DAYS, 30),
+    usageWindowMinutes: 60,
+  };
   const domain = String(env.MAIL_DOMAIN || "").trim().toLowerCase();
   if (!domain || !/^[a-z0-9.-]+\.[a-z]{2,}$/.test(domain)) {
     // Fail loudly in /health and routes rather than silently using someone else's domain.
@@ -36,6 +64,7 @@ export function loadConfig(env = {}) {
       multiUser: String(env.MULTI_USER || "0") === "1" || Boolean(env.USERS_JSON),
       users: parseUsers(env),
       agent: parseAgent(env, ""),
+      retention,
       limits: DEFAULT_ATTACH_LIMITS,
       features: baseFeatures(env),
     };
@@ -66,6 +95,7 @@ export function loadConfig(env = {}) {
     multiUser: String(env.MULTI_USER || "0") === "1" || Boolean(env.USERS_JSON),
     users: parseUsers(env),
     agent: parseAgent(env, domain),
+    retention,
     limits: {
       maxPerEmail: Number(env.MAX_ATTACHMENTS_PER_EMAIL || DEFAULT_ATTACH_LIMITS.maxPerEmail),
       maxBytesPerAtt: Number(env.MAX_ATTACHMENT_BYTES || (Boolean(env.ATTACH_BUCKET) ? 25 * 1024 * 1024 : 12 * 1024 * 1024)),
@@ -75,7 +105,11 @@ export function loadConfig(env = {}) {
   };
 }
 
-/** Optional multi-user table: USERS_JSON=[{"email":"a@x.com","password":"..","role":"admin"}] */
+/**
+ * Optional multi-user table: USERS_JSON=[{"email":"a@x.com","password":"..","role":"admin"}]
+ * @param {Partial<import("./types.js").EdgePostEnv>} env
+ * @returns {import("./types.js").UserConfigEntry[]}
+ */
 function parseUsers(env) {
   const raw = String(env.USERS_JSON || "").trim();
   if (!raw) return [];
@@ -129,6 +163,7 @@ function baseFeatures(env) {
     "pwa-dark-mode-shortcuts",
     "agent-api-scoped-tokens",
     "agent-webhook-events",
+    "cron-retention-cleanup",
     "mcp-server",
   ];
 }

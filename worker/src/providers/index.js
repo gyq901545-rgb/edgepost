@@ -15,6 +15,10 @@ export function listProviders() {
   return Object.entries(PROVIDERS).map(([key, mod]) => ({ key, requiredEnv: mod.requiredEnv }));
 }
 
+/**
+ * Report configuration readiness for each outbound mail provider.
+ * @param {Partial<import("../types.js").EdgePostEnv>} env
+ */
 export function providerStatus(env) {
   return Object.entries(PROVIDERS).map(([key, mod]) => ({
     key,
@@ -32,6 +36,13 @@ function resolveChain(env, cfg) {
   return [...new Set([primary, ...fallback])];
 }
 
+/**
+ * Send an email through the primary configured provider with server-error fallback chain.
+ * @param {import("../types.js").EdgePostEnv} env
+ * @param {import("../types.js").EdgePostConfig} cfg
+ * @param {import("../types.js").OutboundMessage} msg
+ * @returns {Promise<import("../types.js").OutboundResult>}
+ */
 export async function sendEmail(env, cfg, msg) {
   const chain = resolveChain(env, cfg);
   const attempts = [];

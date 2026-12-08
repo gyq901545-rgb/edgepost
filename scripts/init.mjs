@@ -140,6 +140,9 @@ binding = "MAIL_DB"
 database_name = "${dbName}"
 database_id = "${databaseId}"
 ${r2Block}
+[triggers]
+crons = ["0 3 * * *"]
+
 [vars]
 MAIL_DOMAIN = "${domain}"
 BRAND_TITLE = "${brand}"

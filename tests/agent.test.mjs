@@ -149,3 +149,50 @@ test("agent latest flags prompt injection and enforces rate limits + revocation"
   assert.equal(afterRevoke.status, 401);
   env.MAIL_DB.close();
 });
+
+test("agent token supports expires_in_days and rejects invalid perms or expired tokens", async () => {
+  const env = makeEnv();
+
+  // Unknown permission rejected with 400
+  const badPerm = await req(env, "/agent/tokens", {
+    method: "POST",
+    token: env.MAIL_API_TOKEN,
+    body: { name: "bad", prefixes: ["bot"], perms: ["read", "root"] },
+  });
+  assert.equal(badPerm.status, 400);
+
+  // Non-positive expiry rejected with 400
+  const badExp = await req(env, "/agent/tokens", {
+    method: "POST",
+    token: env.MAIL_API_TOKEN,
+    body: { name: "bad-exp", prefixes: ["bot"], expires_in_days: -5 },
+  });
+  assert.equal(badExp.status, 400);
+
+  // Valid expiring token works immediately
+  const created = await req(env, "/agent/tokens", {
+    method: "POST",
+    token: env.MAIL_API_TOKEN,
+    body: { name: "temp-bot", prefixes: ["bot"], perms: ["read"], expires_in_days: 7 },
+  });
+  assert.equal(created.status, 200);
+  assert.ok(created.data.expires_at > Date.now());
+  const me = await req(env, "/agent/me", { token: created.data.token });
+  assert.equal(me.status, 200);
+  assert.equal(me.data.expires_at, created.data.expires_at);
+
+  // Force expiration in DB and confirm 401 token expired
+  await env.MAIL_DB.prepare(`UPDATE agent_tokens SET expires_at = ? WHERE key_id = ?`)
+    .bind(Date.now() - 1000, created.data.keyId)
+    .run();
+  const expiredRes = await req(env, "/agent/me", { token: created.data.token });
+  assert.equal(expiredRes.status, 401);
+  assert.match(expiredRes.data.error, /expired/i);
+
+  // Admin token list marks expired=true
+  const list = await req(env, "/agent/tokens", { token: env.MAIL_API_TOKEN });
+  assert.equal(list.status, 200);
+  const entry = list.data.items.find((t) => t.key_id === created.data.keyId);
+  assert.equal(entry.expired, true);
+  env.MAIL_DB.close();
+});

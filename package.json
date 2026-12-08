@@ -11,9 +11,11 @@
     "deploy": "npm run build && wrangler deploy",
     "init": "node scripts/init.mjs",
     "test": "npm run build && node --test tests/*.test.mjs",
-    "check": "node --check worker/src/index.js && node --check worker/src/helpers.js && node --check worker/src/config.js"
+    "typecheck": "tsc --noEmit",
+    "check": "node --check worker/src/index.js worker/src/config.js worker/src/auth.js worker/src/helpers.js worker/src/validate.js worker/src/db/schema.js worker/src/db/maintenance.js worker/src/mail/mime.js worker/src/mail/translate.js worker/src/mail/queries.js worker/src/mail/inbound.js worker/src/routes/messages.js worker/src/routes/compose.js worker/src/routes/manage.js worker/src/agent/routes.js worker/src/agent/sanitize.js worker/src/agent/tokens.js worker/src/agent/webhook.js"
   },
   "devDependencies": {
+    "typescript": "^7.0.2",
     "wrangler": "^4.0.0"
   },
   "engines": {

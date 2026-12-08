@@ -6,3 +6,4 @@ wrangler.toml
 .DS_Store
 dist/
 wrangler.prod.toml
+package-lock.json

@@ -53,10 +53,17 @@ function fromBase64Url(b64u) {
   }
 }
 
+/**
+ * Normalize a user config entry into an AuthUser shape.
+ * @param {Partial<import("./types.js").UserConfigEntry>} u
+ * @returns {import("./types.js").AuthUser}
+ */
 function normalizeUserRecord(u) {
+  /** @type {"admin" | "user"} */
   const role = u.role === "admin" ? "admin" : "user";
   const email = String(u.email || "").trim().toLowerCase();
   const local = email.includes("@") ? email.split("@")[0] : email;
+  /** @type {string[]} */
   let prefixes;
   if (Array.isArray(u.prefixes) && u.prefixes.length) {
     prefixes = u.prefixes.map((p) => String(p || "").trim().toLowerCase()).filter(Boolean);
@@ -68,10 +75,21 @@ function normalizeUserRecord(u) {
   return { email, role, prefixes };
 }
 
+/**
+ * @param {import("./types.js").EdgePostConfig} cfg
+ * @returns {boolean}
+ */
 export function isMultiUserEnabled(cfg) {
   return Boolean(cfg && cfg.multiUser && Array.isArray(cfg.users) && cfg.users.length > 0);
 }
 
+/**
+ * Authenticate a webmail login request (single-user or multi-user mode).
+ * @param {import("./types.js").EdgePostConfig} cfg
+ * @param {import("./types.js").EdgePostEnv} env
+ * @param {{ email?: string, password?: string }} [creds]
+ * @returns {{ ok: boolean, user?: import("./types.js").AuthUser, error?: string }}
+ */
 export function authenticateLogin(cfg, env, { email = "", password = "" } = {}) {
   const pw = String(password || "").trim();
   if (!pw) return { ok: false, error: "请输入密码" };
@@ -104,6 +122,13 @@ export async function signSessionCookie(user, env, ts = Math.floor(Date.now() / 
   return `v2.${ts}.${b64Email}.${sig}`;
 }
 
+/**
+ * Verify HMAC-signed session cookie and resolve the current user.
+ * @param {Request} request
+ * @param {import("./types.js").EdgePostEnv} env
+ * @param {import("./types.js").EdgePostConfig} cfg
+ * @returns {Promise<import("./types.js").AuthUser | null>}
+ */
 export async function verifySessionCookie(request, env, cfg) {
   const secret = env.SESSION_SECRET || env.MAIL_API_TOKEN || "";
   if (!secret) return null;
@@ -138,6 +163,13 @@ export async function verifySessionCookie(request, env, cfg) {
   return { email: "admin", role: "admin", prefixes: ["*"], via: "cookie" };
 }
 
+/**
+ * Resolve authenticated user from admin Bearer token or session cookie.
+ * @param {Request} request
+ * @param {import("./types.js").EdgePostEnv} env
+ * @param {import("./types.js").EdgePostConfig} cfg
+ * @returns {Promise<import("./types.js").AuthUser | null>}
+ */
 export async function resolveAuthUser(request, env, cfg) {
   const secret = env.MAIL_API_TOKEN;
   const auth = request.headers.get("Authorization") || "";

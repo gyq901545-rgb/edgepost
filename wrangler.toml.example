@@ -19,6 +19,10 @@ database_id = "<your-d1-database-id>"
 # [ai]
 # binding = "AI"
 
+# Daily maintenance Cron Trigger (03:00 UTC): purges trash/spam past retention & stale rate-limit rows.
+[triggers]
+crons = ["0 3 * * *"]
+
 [vars]
 # Required ──────────────────────────────────────────────────────────────
 MAIL_DOMAIN = "mail.example.com"          # the domain whose Email Routing points here
@@ -39,6 +43,8 @@ MAIL_PROVIDER = "resend"
 # MULTI_USER = "0"                         # set "1" + push USERS_JSON secret
 # ENABLE_AGENT_API = "1"
 # AGENT_WEBHOOK_URL = "https://example.com/edgepost-hook"
+# TRASH_RETENTION_DAYS = "30"              # 0 disables auto-purge
+# SPAM_RETENTION_DAYS = "30"               # 0 disables auto-purge
 
 # Secrets (ALWAYS push via `wrangler secret put`, never commit plaintext):
 #   WEB_PASSWORD       — webmail login password (single-user mode)

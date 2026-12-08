@@ -15,8 +15,9 @@
  *   POST /agent/tokens            create token           [admin]
  *   POST /agent/tokens/revoke     revoke token           [admin]
  */
-import { verifyToken, createToken, listTokens, revokeToken, canReadPrefix, hasPerm, buildPrefixSqlClause } from "./tokens.js";
-import { sanitizeForLLM } from "./sanitize.js";
+import { verifyToken, createToken, listTokens, revokeToken, canReadPrefix, hasPerm, buildPrefixSqlClause, ALL_PERMS } from "./tokens.js";
+import { sanitizeForLLMAsync } from "./sanitize.js";
+import { readJsonBody, clampInt } from "../validate.js";
 
 function json(data, status = 200) {
   return Response.json(data, { status, headers: { "Cache-Control": "no-store" } });
@@ -41,7 +42,11 @@ function sinceMs(url, fallbackMinutes = 30) {
   return Date.now() - Math.max(1, Math.min(min, 10080)) * 60000;
 }
 
-async function latestRows(db, { prefixes, since, limit, onlyOtp, onlyAction }) {
+/**
+ * @param {import("../types.js").D1Database} db
+ * @param {{ prefixes: string[], since: number, limit?: number, onlyOtp?: boolean, onlyAction?: boolean }} opts
+ */
+async function latestRows(db, { prefixes, since, limit = 5, onlyOtp = false, onlyAction = false }) {
   const lim = Math.max(1, Math.min(Number(limit) || 5, 50));
   const where = ["received_at >= ?", "folder != 'trash'"];
   const binds = [since];
@@ -68,13 +73,15 @@ function parseJsonArray(raw) {
   }
 }
 
-function mapAgentMail(row, { includeBody = true, sanitize = true } = {}) {
+async function mapAgentMail(row, { includeBody = true, sanitize = true } = {}) {
   const links = parseJsonArray(row.links_json);
   const actionLinks = links.filter((l) => l && l.is_action).slice(0, 8);
   const primary = actionLinks[0]?.url || links[0]?.url || "";
   const subject = String(row.subject || "");
   const rawBody = String(row.text_body || "");
-  const clean = sanitize ? sanitizeForLLM({ subject, text: rawBody, html: row.html_body }) : { text: rawBody, flags: [], safe: true };
+  const clean = sanitize
+    ? await sanitizeForLLMAsync({ subject, text: rawBody, html: row.html_body })
+    : { text: rawBody, flags: [], safe: true };
   return {
     id: row.id,
     to: row.recipient,
@@ -94,6 +101,15 @@ function mapAgentMail(row, { includeBody = true, sanitize = true } = {}) {
   };
 }
 
+/**
+ * Handle `/agent/*` endpoints (admin token management + scoped agent access).
+ * @param {Request} request
+ * @param {import("../types.js").EdgePostEnv} env
+ * @param {import("../types.js").EdgePostConfig} cfg
+ * @param {URL} url
+ * @param {{ db: import("../types.js").D1Database, ensureSchema: (db: import("../types.js").D1Database) => Promise<void>, authorizedAdmin: (req: Request) => Promise<boolean | { ok: boolean, status?: number, error?: string }>, sendMail?: (msg: import("../types.js").OutboundMessage) => Promise<import("../types.js").OutboundResult> }} deps
+ * @returns {Promise<Response | null>}
+ */
 export async function handleAgentRoute(request, env, cfg, url, deps) {
   const { ensureSchema, authorizedAdmin, db } = deps;
   const path = url.pathname;
@@ -119,24 +135,55 @@ export async function handleAgentRoute(request, env, cfg, url, deps) {
   if (path === "/agent/tokens" && request.method === "POST") {
     const denied = await requireAdmin();
     if (denied) return denied;
-    const body = await request.json().catch(() => ({}));
-    const created = await createToken(db, { name: body.name, prefixes: body.prefixes, perms: body.perms });
+    const body = await readJsonBody(request);
+    if (body.perms !== undefined) {
+      if (!Array.isArray(body.perms) || !body.perms.length) {
+        return json({ ok: false, error: "perms must be a non-empty array" }, 400);
+      }
+      const badPerm = body.perms.find((p) => !ALL_PERMS.includes(String(p)));
+      if (badPerm !== undefined) {
+        return json({ ok: false, error: `unknown permission: ${String(badPerm)}` }, 400);
+      }
+    }
+    if (body.expires_in_days !== undefined && (!Number.isFinite(Number(body.expires_in_days)) || Number(body.expires_in_days) <= 0)) {
+      return json({ ok: false, error: "expires_in_days must be a positive number" }, 400);
+    }
+    if (body.expires_at !== undefined && (!Number.isFinite(Number(body.expires_at)) || Number(body.expires_at) <= Date.now())) {
+      return json({ ok: false, error: "expires_at must be a future timestamp in ms" }, 400);
+    }
+    const created = await createToken(db, {
+      name: body.name,
+      prefixes: body.prefixes,
+      perms: body.perms,
+      expiresInDays: body.expires_in_days !== undefined ? Number(body.expires_in_days) : undefined,
+      expiresAt: body.expires_at !== undefined ? Number(body.expires_at) : undefined,
+    });
     return json({ ok: true, ...created, warning: "store this token now; it is not recoverable" });
   }
   if (path === "/agent/tokens/revoke" && request.method === "POST") {
     const denied = await requireAdmin();
     if (denied) return denied;
-    const body = await request.json().catch(() => ({}));
+    const body = await readJsonBody(request);
     const changed = await revokeToken(db, body.id || body.key_id);
     return json({ ok: changed > 0, revoked: changed });
   }
 
   // ── everything below requires a scoped agent token ──────────────────────
   const identity = await verifyToken(db, request, { rateLimitPerMin: cfg.agent.rateLimitPerMin });
-  if (!identity.ok) return json({ ok: false, error: identity.error }, identity.status || 401);
+  if (identity.ok === false) {
+    const failed = /** @type {import("../types.js").AgentAuthFailure} */ (identity);
+    return json({ ok: false, error: failed.error }, failed.status || 401);
+  }
 
   if (path === "/agent/me") {
-    return json({ ok: true, name: identity.name, prefixes: identity.prefixes, perms: identity.perms, domain: cfg.domain });
+    return json({
+      ok: true,
+      name: identity.name,
+      prefixes: identity.prefixes,
+      perms: identity.perms,
+      expires_at: identity.expiresAt || 0,
+      domain: cfg.domain,
+    });
   }
 
   if (path === "/agent/latest" && request.method === "GET") {
@@ -146,11 +193,12 @@ export async function handleAgentRoute(request, env, cfg, url, deps) {
     const rows = await latestRows(db, {
       prefixes: scope.prefixes,
       since: sinceMs(url),
-      limit: url.searchParams.get("limit"),
+      limit: clampInt(url.searchParams.get("limit"), 5, 1, 50),
       onlyOtp: url.searchParams.get("has_otp") === "1",
       onlyAction: url.searchParams.get("has_action") === "1",
     });
-    const items = rows.filter((r) => canReadPrefix(identity, r.recipient)).map((r) => mapAgentMail(r, { sanitize: cfg.agent.sanitizeForLLM }));
+    const scopedRows = rows.filter((r) => canReadPrefix(identity, r.recipient));
+    const items = await Promise.all(scopedRows.map((r) => mapAgentMail(r, { sanitize: cfg.agent.sanitizeForLLM })));
     return json({ ok: true, count: items.length, items });
   }
 
@@ -187,12 +235,13 @@ export async function handleAgentRoute(request, env, cfg, url, deps) {
     const scope = resolveRequestedPrefixes(identity, url.searchParams.get("prefix"));
     if (!scope.ok) return json({ ok: false, error: scope.error }, scope.status);
     const rows = await latestRows(db, { prefixes: scope.prefixes, since: sinceMs(url, 30), limit: 10, onlyAction: true });
-    const items = rows
-      .filter((r) => canReadPrefix(identity, r.recipient))
-      .map((r) => {
-        const m = mapAgentMail(r, { includeBody: false, sanitize: cfg.agent.sanitizeForLLM });
+    const scopedRows = rows.filter((r) => canReadPrefix(identity, r.recipient));
+    const items = await Promise.all(
+      scopedRows.map(async (r) => {
+        const m = await mapAgentMail(r, { includeBody: false, sanitize: cfg.agent.sanitizeForLLM });
         return { id: m.id, to: m.to, from: m.from, subject: m.subject, received_at: m.received_at, primary_link: m.primary_link, action_links: m.action_links };
-      });
+      })
+    );
     return json({ ok: true, count: items.length, items });
   }
 

@@ -21,6 +21,10 @@ function randomHex(bytes) {
 
 export const ALL_PERMS = ["read", "otp", "links", "send", "delete"];
 
+/**
+ * Ensure agent token and rate-limit tables exist (including additive migrations).
+ * @param {import("../types.js").D1Database} db
+ */
 export async function ensureAgentSchema(db) {
   await db.batch([
     db.prepare(`CREATE TABLE IF NOT EXISTS agent_tokens (
@@ -33,6 +37,7 @@ export async function ensureAgentSchema(db) {
       created_at INTEGER NOT NULL,
       last_used_at INTEGER NOT NULL DEFAULT 0,
       revoked_at INTEGER NOT NULL DEFAULT 0,
+      expires_at INTEGER NOT NULL DEFAULT 0,
       request_count INTEGER NOT NULL DEFAULT 0
     )`),
     db.prepare(`CREATE TABLE IF NOT EXISTS agent_usage (
@@ -42,43 +47,88 @@ export async function ensureAgentSchema(db) {
       PRIMARY KEY (token_id, minute)
     )`),
   ]);
+  try {
+    await db.prepare(`ALTER TABLE agent_tokens ADD COLUMN expires_at INTEGER NOT NULL DEFAULT 0`).run();
+  } catch {
+    // Column already exists
+  }
 }
 
-export async function createToken(db, { name, prefixes, perms } = {}) {
+/**
+ * Create a scoped agent token (returns plaintext once; only SHA-256 is stored).
+ * @param {import("../types.js").D1Database} db
+ * @param {{ name?: string, prefixes?: string[], perms?: string[], expiresInDays?: number, expiresAt?: number }} [opts]
+ */
+export async function createToken(db, { name, prefixes, perms, expiresInDays, expiresAt } = {}) {
   await ensureAgentSchema(db);
+  const now = Date.now();
   const keyId = randomHex(6);
   const secret = randomHex(24);
   const token = `ep_${keyId}_${secret}`;
   const scope = Array.isArray(prefixes) && prefixes.length ? prefixes.map((p) => String(p).toLowerCase()) : ["*"];
   const allowed = Array.isArray(perms) && perms.length ? perms.filter((p) => ALL_PERMS.includes(p)) : ["read", "otp", "links"];
+  let resolvedExpiresAt = 0;
+  if (Number.isFinite(expiresAt) && Number(expiresAt) > now) {
+    resolvedExpiresAt = Math.trunc(Number(expiresAt));
+  } else if (Number.isFinite(expiresInDays) && Number(expiresInDays) > 0) {
+    const cappedDays = Math.min(Number(expiresInDays), 3650);
+    resolvedExpiresAt = now + Math.trunc(cappedDays * 86400 * 1000);
+  }
   await db
     .prepare(
-      `INSERT INTO agent_tokens (name, key_id, token_hash, prefixes_json, perms_json, created_at)
-       VALUES (?, ?, ?, ?, ?, ?)`
+      `INSERT INTO agent_tokens (name, key_id, token_hash, prefixes_json, perms_json, created_at, expires_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?)`
     )
-    .bind(String(name || "").slice(0, 80), keyId, await sha256Hex(token), JSON.stringify(scope), JSON.stringify(allowed), Date.now())
+    .bind(
+      String(name || "").slice(0, 80),
+      keyId,
+      await sha256Hex(token),
+      JSON.stringify(scope),
+      JSON.stringify(allowed),
+      now,
+      resolvedExpiresAt
+    )
     .run();
-  return { token, keyId, prefixes: scope, perms: allowed };
+  return { token, keyId, prefixes: scope, perms: allowed, expires_at: resolvedExpiresAt };
 }
 
+/**
+ * List up to 100 agent tokens (metadata only — never returns hashes or secrets).
+ * @param {import("../types.js").D1Database} db
+ */
 export async function listTokens(db) {
   await ensureAgentSchema(db);
+  const now = Date.now();
   const res = await db
-    .prepare(`SELECT id, name, key_id, prefixes_json, perms_json, created_at, last_used_at, revoked_at, request_count FROM agent_tokens ORDER BY id DESC LIMIT 100`)
+    .prepare(
+      `SELECT id, name, key_id, prefixes_json, perms_json, created_at, last_used_at, revoked_at, expires_at, request_count
+       FROM agent_tokens ORDER BY id DESC LIMIT 100`
+    )
     .all();
-  return (res.results || []).map((r) => ({
-    id: r.id,
-    name: r.name,
-    key_id: r.key_id,
-    prefixes: safeJson(r.prefixes_json, []),
-    perms: safeJson(r.perms_json, []),
-    created_at: r.created_at,
-    last_used_at: r.last_used_at,
-    revoked: Boolean(r.revoked_at),
-    request_count: r.request_count,
-  }));
+  return (res.results || []).map((r) => {
+    const exp = Number(r.expires_at || 0);
+    return {
+      id: r.id,
+      name: r.name,
+      key_id: r.key_id,
+      prefixes: safeJson(r.prefixes_json, []),
+      perms: safeJson(r.perms_json, []),
+      created_at: r.created_at,
+      last_used_at: r.last_used_at,
+      revoked: Boolean(r.revoked_at),
+      expires_at: exp,
+      expired: Boolean(exp > 0 && exp <= now),
+      request_count: r.request_count,
+    };
+  });
 }
 
+/**
+ * Revoke an agent token by numeric id or key_id.
+ * @param {import("../types.js").D1Database} db
+ * @param {string | number} idOrKeyId
+ * @returns {Promise<number>}
+ */
 export async function revokeToken(db, idOrKeyId) {
   await ensureAgentSchema(db);
   const raw = String(idOrKeyId || "").trim();
@@ -90,6 +140,13 @@ export async function revokeToken(db, idOrKeyId) {
   return Number(res.meta?.changes || 0);
 }
 
+/**
+ * Verify a scoped agent Bearer token and enforce expiry + per-minute rate limit.
+ * @param {import("../types.js").D1Database} db
+ * @param {Request} request
+ * @param {{ rateLimitPerMin?: number }} [opts]
+ * @returns {Promise<import("../types.js").AgentIdentity | import("../types.js").AgentAuthFailure>}
+ */
 export async function verifyToken(db, request, { rateLimitPerMin = 60 } = {}) {
   const auth = request.headers.get("Authorization") || "";
   if (!auth.startsWith("Bearer ")) return { ok: false, status: 401, error: "missing bearer token" };
@@ -99,10 +156,14 @@ export async function verifyToken(db, request, { rateLimitPerMin = 60 } = {}) {
   await ensureAgentSchema(db);
   const hash = await sha256Hex(token);
   const row = await db
-    .prepare(`SELECT id, name, prefixes_json, perms_json, revoked_at FROM agent_tokens WHERE token_hash = ?`)
+    .prepare(`SELECT id, name, prefixes_json, perms_json, revoked_at, expires_at FROM agent_tokens WHERE token_hash = ?`)
     .bind(hash)
     .first();
   if (!row || row.revoked_at) return { ok: false, status: 401, error: "invalid or revoked token" };
+  const expiresAt = Number(row.expires_at || 0);
+  if (expiresAt > 0 && expiresAt <= Date.now()) {
+    return { ok: false, status: 401, error: "token expired" };
+  }
 
   const minute = Math.floor(Date.now() / 60000);
   await db
@@ -115,7 +176,7 @@ export async function verifyToken(db, request, { rateLimitPerMin = 60 } = {}) {
   const usage = await db.prepare(`SELECT count FROM agent_usage WHERE token_id = ? AND minute = ?`).bind(row.id, minute).first();
   const used = Number(usage?.count || 0);
   if (used > rateLimitPerMin) {
-    return { ok: false, status: 429, error: `rate limit exceeded (${rateLimitPerMin}/min)`, tokenId: row.id };
+    return { ok: false, status: 429, error: `rate limit exceeded (${rateLimitPerMin}/min)`, tokenId: Number(row.id) };
   }
 
   await db.prepare(`UPDATE agent_tokens SET last_used_at = ?, request_count = request_count + 1 WHERE id = ?`).bind(Date.now(), row.id).run();
@@ -123,10 +184,11 @@ export async function verifyToken(db, request, { rateLimitPerMin = 60 } = {}) {
 
   return {
     ok: true,
-    tokenId: row.id,
-    name: row.name,
+    tokenId: Number(row.id),
+    name: String(row.name || ""),
     prefixes: safeJson(row.prefixes_json, ["*"]),
     perms: safeJson(row.perms_json, []),
+    expiresAt,
   };
 }
 

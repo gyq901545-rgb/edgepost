@@ -8,7 +8,7 @@ No server, no port 25, no IMAP. One Worker, one D1 database, MIT licensed.
 
 [![Deploy to Cloudflare](https://img.shields.io/badge/deploy-Cloudflare%20Workers-f38020?style=flat-square)](https://workers.cloudflare.com/)
 [![License](https://img.shields.io/badge/license-MIT-blue?style=flat-square)](./LICENSE)
-[![Tests](https://img.shields.io/badge/tests-41%20passing-brightgreen?style=flat-square)](#-development)
+[![Tests](https://img.shields.io/badge/tests-47%20passing-brightgreen?style=flat-square)](#-development)
 
 </div>
 
@@ -49,12 +49,13 @@ prompt-injection sanitizing, and a bundled MCP server.
 
 **Agent side (the differentiator)**
 
-- **Scoped tokens**: `ep_<keyId>_<secret>`, stored hashed, prefix-scoped, instantly revocable
+- **Scoped tokens**: `ep_<keyId>_<secret>`, stored hashed, prefix-scoped, optional `expires_in_days` auto-expiry, instantly revocable
 - `GET /agent/otp` — newest verification code, supports long-poll (`wait_ms`)
 - `GET /agent/links` — login / verify / magic-link URLs, ranked
 - `GET /agent/latest` — sanitized mail JSON for LLM consumption
 - `POST /agent/send` — send from an in-scope alias
-- **Prompt-injection sanitizer**: strips zero-width chars, HTML comments, CSS-hidden nodes; flags and quotes "ignore previous instructions" style payloads
+- **Prompt-injection sanitizer**: Cloudflare native `HTMLRewriter` (with nesting-aware DOM state-machine fallback) strips zero-width chars, HTML comments, `hidden`/`aria-hidden`, CSS-hidden (`display:none`, `color:transparent`, off-screen, comment-obfuscated) subtrees; flags and quotes injection payloads
+- **Scheduled Cron maintenance**: daily `scheduled()` trigger auto-purges expired trash/spam (cascading D1 chunks & R2 objects) and stale rate-limit rows
 - **Event webhook** (`mail.received`) with HMAC signature — wake n8n / Dify / your bot instead of polling
 - **MCP server** included (`mcp/server.mjs`), so Claude/Cursor can read your OTP directly
 
@@ -129,6 +130,7 @@ All deployment-specific values are env vars — nothing is hard-coded.
 | `AGENT_SANITIZE` | — | `1` (default) strips injection bait before LLM use |
 | `AGENT_WEBHOOK_URL` / `AGENT_WEBHOOK_SECRET` | — | Push `mail.received` with HMAC signature |
 | `MAX_ATTACHMENT_BYTES` | — | Override per-attachment cap (12 MB D1 / 25 MB R2) |
+| `TRASH_RETENTION_DAYS` / `SPAM_RETENTION_DAYS` | — | Cron auto-purge days (`30` default, `0` disables) |
 
 Secrets (never in `wrangler.toml`): `RESEND_API_KEY`, `BREVO_API_KEY`,
 `SMTP2GO_API_KEY`, `MAILGUN_API_KEY` + `MAILGUN_DOMAIN`,
@@ -181,23 +183,38 @@ open the verification link → confirm*.
 ```
 web/                  # index.html + styles.css + app.js (source of truth)
 worker/src/
-  index.js            # fetch() router + email() inbound pipeline
+  index.js            # thin Worker entry: email(), fetch(), scheduled()
   config.js           # env → config (no hard-coded domain/brand)
-  helpers.js          # attachments, .eml export, rules, notifications
-  mail/mime.js        # pure MIME parsing / decoding / link extraction
+  auth.js             # single/multi-user login, HMAC cookie, prefix scoping
+  validate.js         # shared route input parsing & bounds validation
+  types.d.ts          # TypeScript/JSDoc contracts (`npm run typecheck`)
+  helpers.js          # attachments (D1/R2), .eml export, rules, notifications
+  db/
+    schema.js         # idempotent D1 DDL & additive migrations
+    maintenance.js    # Cron Trigger retention purge & orphan cleanup
+  mail/
+    mime.js           # pure MIME parsing / decoding / link extraction
+    translate.js      # Workers AI + fallback multilingual translation
+    queries.js        # row enrichment, inline CID payload, thread assembly
+    inbound.js        # catch-all email() ingestion & forwarding pipeline
+  routes/
+    messages.js       # /inbox, /message/*, /messages/*, /attachment/*, /translate*
+    compose.js        # /send, /sent/*, /drafts/*
+    manage.js         # /aliases/*, /rules/*, /contacts, /settings/*
   providers/          # resend, brevo, mailgun, ses, smtp2go + fallback chain
-  agent/              # scoped tokens, sanitizer, routes, webhook
+  agent/              # scoped tokens (with expiry), HTMLRewriter sanitizer, routes, webhook
   generated/web.js    # build output (inlined UI) — do not edit
 scripts/build.mjs     # inlines web/ into the Worker
 scripts/init.mjs      # one-command setup wizard
 mcp/server.mjs        # MCP stdio server
-tests/                # 41 tests: MIME/GBK/CID fixtures, sanitizer, providers, SQLite Agent/Multi-user/R2 integration
+tests/                # 47 tests: MIME/GBK/CID fixtures, sanitizer, Cron purge, providers, SQLite Agent/Multi-user/R2 integration
 ```
 
 ```bash
 npm run build         # inline web/ → worker/src/generated/web.js
 npm run dev           # wrangler dev (local D1)
-npm test              # build + node --test (41 tests)
+npm run typecheck     # tsc --noEmit (JSDoc static type check)
+npm test              # build + node --test (47 tests)
 npm run deploy        # build + wrangler deploy
 ```
 
@@ -224,7 +241,8 @@ MIT © contributors. Not affiliated with Cloudflare, Resend or any provider.
 
 | Area | Evidence |
 | :--- | :--- |
-| Unit & SQLite integration tests | `npm test` → **41/41 pass** (MIME/GBK/CID/RFC2231 fixtures, sanitizer, config, 5 providers incl. SES UTF-8, Agent API prefix/rate-limit/revoke, multi-user isolation, R2 + D1 chunked attachment roundtrip) |
+| Unit & SQLite integration tests | `npm test` → **47/47 pass** (MIME/GBK/CID/RFC2231 fixtures, `HTMLRewriter`/state-machine sanitizer, Cron retention + R2 cascade, config, 5 providers incl. SES UTF-8, Agent API prefix/expiry/rate-limit/revoke, multi-user isolation, R2 + D1 chunked attachment roundtrip) |
+| Static type check | `npm run typecheck` (`tsc --noEmit` + `checkJs`) → **0 errors** across all Worker modules |
 | Clean-room reproduction | Ran on a fresh 4 vCPU / 8 GiB box (`git clone` → `node scripts/build.mjs` → `node --test`) → **31/31 pass, 0 npm deps** |
 | Local Worker run | `wrangler dev` real D1: login, inbox schema bootstrap, alias ledger, advanced search, agent token CRUD all 200 |
 | Live Cloudflare deploy | `wrangler deploy` → 329 KiB (75 KiB gzip), Worker live, `/`, `/health`, `/manifest.webmanifest`, `/ui/login` all 200 |
