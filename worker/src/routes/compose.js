@@ -10,6 +10,7 @@
 import { isUnrestricted, userCanAccessAddress } from "../auth.js";
 import { bumpMailboxVersion } from "../db/schema.js";
 import { providerStatus, sendEmail } from "../providers/index.js";
+import { isSafeCustomHeaderName, sanitizeHeaderValue } from "../providers/common.js";
 import {
   computeThreadKey,
   extractEmailAddress,
@@ -88,7 +89,7 @@ export async function handleComposeRoutes(ctx) {
     const to = normalizeEmailList(body.to);
     const cc = normalizeEmailList(body.cc);
     const bcc = normalizeEmailList(body.bcc);
-    const subject = boundedString(body.subject, 500);
+    const subject = sanitizeHeaderValue(boundedString(body.subject, 500), 500);
     const text = body.text ? String(body.text) : "";
     const isMarkdown = Boolean(body.is_markdown);
     let html = body.html ? String(body.html) : "";
@@ -99,28 +100,34 @@ export async function handleComposeRoutes(ctx) {
     if (scheduledAt === null) {
       return Response.json({ ok: false, error: "invalid scheduled_at timestamp (expected ISO-8601)" }, { status: 400 });
     }
-    const inReplyTo = normalizeMessageId(body.in_reply_to || "");
-    const referencesHdr = boundedString(body.references, 1000);
-    let from = boundedString(body.from, 256);
-    let replyTo = body.reply_to ? boundedString(body.reply_to, 256) : "";
+    const inReplyTo = sanitizeHeaderValue(normalizeMessageId(body.in_reply_to || ""), 300);
+    const referencesHdr = sanitizeHeaderValue(boundedString(body.references, 1000), 1000);
+    const allowedDomains = Array.isArray(cfg.domains) && cfg.domains.length ? cfg.domains : [cfg.domain];
+    let from = sanitizeHeaderValue(boundedString(body.from, 256), 256);
+    let replyTo = body.reply_to ? sanitizeHeaderValue(boundedString(body.reply_to, 256), 256) : "";
     if (!from && body.from_prefix) {
       const prefix = boundedString(body.from_prefix, 64);
       if (!/^[A-Za-z0-9._+-]+$/.test(prefix)) {
         return Response.json({ ok: false, error: "发件前缀仅允许字母、数字及 . _ + -" }, { status: 400 });
       }
       const reqDomain = boundedString(body.from_domain, 120).toLowerCase();
-      const allowedDomains = Array.isArray(cfg.domains) && cfg.domains.length ? cfg.domains : [cfg.domain];
       const chosenDomain = reqDomain ? (allowedDomains.includes(reqDomain) ? reqDomain : "") : cfg.domain;
       if (!chosenDomain) {
         return Response.json({ ok: false, error: `发件域名不在允许列表中（支持：${allowedDomains.join(", ")}）` }, { status: 400 });
       }
       const addr = `${prefix}@${chosenDomain}`;
-      const fname = boundedString(body.from_name, 120);
+      const fname = sanitizeHeaderValue(boundedString(body.from_name, 120), 120);
       from = fname ? `${fname} <${addr}>` : addr;
       if (!replyTo) replyTo = addr;
     }
     if (!from) from = cfg.defaultFrom;
-    if (!userCanAccessAddress(user, extractEmailAddress(from))) {
+    const fromEmail = extractEmailAddress(from).toLowerCase();
+    const atIdx = fromEmail.lastIndexOf("@");
+    const fromDomain = atIdx > 0 ? fromEmail.slice(atIdx + 1) : "";
+    if (!fromEmail || !fromDomain || !allowedDomains.includes(fromDomain)) {
+      return Response.json({ ok: false, error: `发件域名不在允许列表中（支持：${allowedDomains.join(", ")}）` }, { status: 400 });
+    }
+    if (!userCanAccessAddress(user, fromEmail)) {
       return Response.json({ ok: false, error: "当前账号无权使用该发件人前缀" }, { status: 403 });
     }
     if (!to.length || !subject || (!text && !html)) {
@@ -199,9 +206,17 @@ export async function handleComposeRoutes(ctx) {
     if (inReplyTo) customHeaders["In-Reply-To"] = inReplyTo;
     if (referencesHdr) customHeaders["References"] = referencesHdr;
     else if (inReplyTo) customHeaders["References"] = inReplyTo;
-    if (body.headers && typeof body.headers === "object") {
+    if (body.headers && typeof body.headers === "object" && !Array.isArray(body.headers)) {
+      let added = 0;
       for (const [k, v] of Object.entries(body.headers)) {
-        if (k && v) customHeaders[String(k)] = String(v);
+        if (added >= 20) break;
+        const key = String(k || "").trim();
+        if (!key || !isSafeCustomHeaderName(key)) continue;
+        if (["in-reply-to", "references"].includes(key.toLowerCase())) continue;
+        const val = sanitizeHeaderValue(v, 1000);
+        if (!val) continue;
+        customHeaders[key] = val;
+        added += 1;
       }
     }
 
@@ -246,8 +261,11 @@ export async function handleComposeRoutes(ctx) {
       const draftId = parsePositiveInt(body.draft_id);
       if (draftId !== null) {
         try {
-          await env.MAIL_DB.prepare(`DELETE FROM mail_drafts WHERE id = ?`).bind(draftId).run();
-          await bumpMailboxVersion(env.MAIL_DB);
+          const draftRow = await env.MAIL_DB.prepare(`SELECT from_prefix FROM mail_drafts WHERE id = ?`).bind(draftId).first();
+          if (draftRow && userCanAccessAddress(user, draftRow.from_prefix)) {
+            await env.MAIL_DB.prepare(`DELETE FROM mail_drafts WHERE id = ?`).bind(draftId).run();
+            await bumpMailboxVersion(env.MAIL_DB);
+          }
         } catch {}
       }
     }

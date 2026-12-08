@@ -1,14 +1,58 @@
 /** Shared helpers for outbound provider adapters. */
 
+const RESERVED_MIME_HEADERS = new Set([
+  "from",
+  "to",
+  "cc",
+  "bcc",
+  "sender",
+  "return-path",
+  "reply-to",
+  "date",
+  "subject",
+  "message-id",
+  "mime-version",
+  "content-type",
+  "content-transfer-encoding",
+  "content-disposition",
+  "dkim-signature",
+  "domainkey-signature",
+  "received",
+  "authentication-results",
+  "arc-seal",
+  "arc-message-signature",
+  "arc-authentication-results",
+  "delivered-to",
+  "x-original-to",
+]);
+
+/** Strip CR/LF/NUL characters to prevent SMTP/MIME header injection. */
+export function sanitizeHeaderValue(value, maxLen = 1000) {
+  return String(value ?? "")
+    .replace(/[\r\n\0]+/g, " ")
+    .trim()
+    .slice(0, maxLen);
+}
+
+/** Validate a custom header name (RFC 5322 token, non-reserved). */
+export function isSafeCustomHeaderName(name) {
+  const k = String(name || "").trim();
+  if (!k || k.length > 64) return false;
+  if (!/^[A-Za-z0-9-]+$/.test(k)) return false;
+  return !RESERVED_MIME_HEADERS.has(k.toLowerCase());
+}
+
 export function parseAddress(raw) {
-  const s = String(raw || "").trim();
+  const s = sanitizeHeaderValue(raw, 320);
   const m = s.match(/^\s*(.*?)\s*<([^>]+)>\s*$/);
   if (m) return { name: m[1].replace(/^"|"$/g, "").trim(), email: m[2].trim() };
   return { name: "", email: s };
 }
 
 export function formatAddress({ name, email }) {
-  return name ? `${name} <${email}>` : email;
+  const cleanEmail = sanitizeHeaderValue(email, 256);
+  const cleanName = sanitizeHeaderValue(name, 160);
+  return cleanName ? `${cleanName} <${cleanEmail}>` : cleanEmail;
 }
 
 export function base64ToBytes(b64) {
@@ -20,7 +64,13 @@ export function base64ToBytes(b64) {
 
 export function headersToObject(headers) {
   const out = {};
-  for (const [k, v] of Object.entries(headers || {})) if (k && v != null && v !== "") out[String(k)] = String(v);
+  for (const [k, v] of Object.entries(headers || {})) {
+    const key = String(k || "").trim();
+    if (!key || v == null || v === "") continue;
+    if (!/^[A-Za-z0-9-]+$/.test(key) || RESERVED_MIME_HEADERS.has(key.toLowerCase())) continue;
+    const val = sanitizeHeaderValue(v, 1000);
+    if (val) out[key] = val;
+  }
   return out;
 }
 
@@ -34,9 +84,9 @@ export function utf8ToBase64(text) {
   return btoa(bin);
 }
 
-/** RFC 2047 encode a header value when it contains non-ASCII. */
+/** RFC 2047 encode a header value when it contains non-ASCII (always strips CR/LF/NUL). */
 export function encodeHeaderValue(value) {
-  const s = String(value || "");
+  const s = sanitizeHeaderValue(value, 2000);
   // eslint-disable-next-line no-control-regex
   if (!/[^\x00-\x7F]/.test(s)) return s;
   return `=?UTF-8?B?${utf8ToBase64(s)}?=`;

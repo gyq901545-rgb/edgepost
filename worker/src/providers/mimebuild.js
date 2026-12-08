@@ -1,5 +1,5 @@
 /** Build a standards-compliant raw MIME message (used by Amazon SES SendRawEmail). */
-import { encodeHeaderValue, encodeAddressHeader, utf8ToBase64 } from "./common.js";
+import { encodeHeaderValue, encodeAddressHeader, utf8ToBase64, sanitizeHeaderValue, isSafeCustomHeaderName } from "./common.js";
 
 const CRLF = "\r\n";
 
@@ -30,12 +30,15 @@ export function buildRawMime(msg) {
   lines.push(`Subject: ${encodeHeaderValue(msg.subject)}`);
   lines.push(`Date: ${date}`);
   if (msg.messageId) lines.push(`Message-ID: ${msg.messageId}`);
-  if (headers["In-Reply-To"]) lines.push(`In-Reply-To: ${headers["In-Reply-To"]}`);
-  if (headers["References"]) lines.push(`References: ${headers["References"]}`);
+  if (headers["In-Reply-To"]) lines.push(`In-Reply-To: ${sanitizeHeaderValue(headers["In-Reply-To"], 300)}`);
+  if (headers["References"]) lines.push(`References: ${sanitizeHeaderValue(headers["References"], 1000)}`);
   if (msg.replyTo) lines.push(`Reply-To: ${encodeAddressHeader(msg.replyTo)}`);
   for (const [k, v] of Object.entries(headers)) {
-    if (["In-Reply-To", "References", "Reply-To"].includes(k)) continue;
-    lines.push(`${k}: ${encodeHeaderValue(v)}`);
+    const key = String(k || "").trim();
+    if (!key || !isSafeCustomHeaderName(key)) continue;
+    if (["in-reply-to", "references"].includes(key.toLowerCase())) continue;
+    const cleanVal = encodeHeaderValue(v);
+    if (cleanVal) lines.push(`${key}: ${cleanVal}`);
   }
   lines.push("MIME-Version: 1.0");
   lines.push(`Content-Type: multipart/mixed; boundary="${boundaryMixed}"`);

@@ -268,6 +268,8 @@ export async function handleInboundEmail(message, env, ctx, cfg) {
       sender,
       subject,
       subject_zh: subjectZh,
+      text_body: textBody,
+      html_body: htmlBody,
       otp_code: otpCode,
       primary_link: actionLinks[0]?.url || links[0]?.url || "",
       action_links: actionLinks.slice(0, 8),
