@@ -536,19 +536,22 @@ export function sanitizeForLLM({ subject = "", text = "", html = "" } = {}) {
   let body = "";
   let hiddenRemoved = false;
   let commentsRemoved = false;
-  if (text) {
-    body = String(text);
-  } else if (html) {
+  if (html) {
     const extracted = extractSafeTextStateMachine(html);
     body = extracted.text;
     hiddenRemoved = extracted.hiddenRemoved;
     commentsRemoved = extracted.commentsRemoved;
+  }
+  if (!body && text) {
+    body = String(text);
   }
   return finalizeSanitization({ subject, body, html, hiddenRemoved, commentsRemoved });
 }
 
 /**
  * Sanitize a mail payload before it reaches a model (async — uses Cloudflare HTMLRewriter when available).
+ * When HTML is present, always derive LLM-safe text from DOM-sanitized HTML first so hidden DOM nodes
+ * that were flattened into `text_body` during ingestion cannot leak to the model.
  * @param {{ subject?: string, text?: string, html?: string }} [input]
  * @returns {Promise<import("../types.js").SanitizeResult>}
  */
@@ -556,9 +559,7 @@ export async function sanitizeForLLMAsync({ subject = "", text = "", html = "" }
   let body = "";
   let hiddenRemoved = false;
   let commentsRemoved = false;
-  if (text) {
-    body = String(text);
-  } else if (html) {
+  if (html) {
     const extracted =
       typeof globalThis.HTMLRewriter === "function"
         ? await extractSafeTextWithHTMLRewriter(html)
@@ -566,6 +567,9 @@ export async function sanitizeForLLMAsync({ subject = "", text = "", html = "" }
     body = extracted.text;
     hiddenRemoved = extracted.hiddenRemoved;
     commentsRemoved = extracted.commentsRemoved;
+  }
+  if (!body && text) {
+    body = String(text);
   }
   return finalizeSanitization({ subject, body, html, hiddenRemoved, commentsRemoved });
 }
