@@ -277,7 +277,7 @@ export async function provisionDomain(opts) {
 
   // 2. Load existing DNS records
   const dnsList = await cfReq(`/zones/${zone.id}/dns_records?per_page=200`);
-  const existingDns = Array.isArray(dnsList.result) ? dnsList.result : [];
+  let existingDns = Array.isArray(dnsList.result) ? dnsList.result : [];
 
   // 3. Ensure inbound Cloudflare Email Routing MX + SPF records
   const hasCfMx = existingDns.some(
@@ -295,6 +295,11 @@ export async function provisionDomain(opts) {
       if (en.ok) {
         enabledViaApi = true;
         steps.push({ step: "email_routing_mx", action: "enabled_via_api", domain: cleanDomain });
+        // Refresh DNS snapshot so the SPF record Cloudflare auto-created is not duplicated below.
+        const refreshed = await cfReq(`/zones/${zone.id}/dns_records?per_page=200`, {}, true);
+        if (refreshed.ok && Array.isArray(refreshed.result)) {
+          existingDns = refreshed.result;
+        }
       }
     }
     if (!enabledViaApi) {
