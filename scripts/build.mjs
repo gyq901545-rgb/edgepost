@@ -36,11 +36,15 @@ export const WEB_HTML_TEMPLATE = ${JSON.stringify(inlined)};
 export function renderIndexHtml(cfg = {}) {
   const title = String(cfg.title || "EdgePost");
   const short = String(cfg.short || title);
+  const provider = String(cfg.provider || "resend").toUpperCase();
+  const maxAttMb = Number(cfg.maxAttachmentMb || 12);
   const payload = {
     domain: String(cfg.domain || ""),
     brandTitle: title,
     brandShort: short,
     defaultFromName: String(cfg.defaultFromName || ""),
+    provider: String(cfg.provider || "resend"),
+    maxAttachmentMb: maxAttMb,
   };
   return WEB_HTML_TEMPLATE.split("__BRAND_TITLE__")
     .join(title)
@@ -48,6 +52,10 @@ export function renderIndexHtml(cfg = {}) {
     .join(short)
     .split("__MAIL_DOMAIN__")
     .join(payload.domain || "example.com")
+    .split("__MAIL_PROVIDER__")
+    .join(provider)
+    .split("__MAX_ATT_MB__")
+    .join(String(maxAttMb))
     .split("__EP_CONFIG__")
     .join(JSON.stringify(payload));
 }

@@ -8,7 +8,7 @@ No server, no port 25, no IMAP. One Worker, one D1 database, MIT licensed.
 
 [![Deploy to Cloudflare](https://img.shields.io/badge/deploy-Cloudflare%20Workers-f38020?style=flat-square)](https://workers.cloudflare.com/)
 [![License](https://img.shields.io/badge/license-MIT-blue?style=flat-square)](./LICENSE)
-[![Tests](https://img.shields.io/badge/tests-31%20passing-brightgreen?style=flat-square)](#-development)
+[![Tests](https://img.shields.io/badge/tests-41%20passing-brightgreen?style=flat-square)](#-development)
 
 </div>
 
@@ -191,13 +191,13 @@ worker/src/
 scripts/build.mjs     # inlines web/ into the Worker
 scripts/init.mjs      # one-command setup wizard
 mcp/server.mjs        # MCP stdio server
-tests/                # 31 tests: MIME fixtures, sanitizer, config, providers
+tests/                # 41 tests: MIME/GBK/CID fixtures, sanitizer, providers, SQLite Agent/Multi-user/R2 integration
 ```
 
 ```bash
 npm run build         # inline web/ → worker/src/generated/web.js
 npm run dev           # wrangler dev (local D1)
-npm test              # build + node --test (31 tests)
+npm test              # build + node --test (41 tests)
 npm run deploy        # build + wrangler deploy
 ```
 
@@ -224,7 +224,7 @@ MIT © contributors. Not affiliated with Cloudflare, Resend or any provider.
 
 | Area | Evidence |
 | :--- | :--- |
-| Unit/integration tests | `npm test` → **31/31 pass** (MIME fixtures, RFC2047/QP/base64, sanitizer, config, provider contract & fallback) |
+| Unit & SQLite integration tests | `npm test` → **41/41 pass** (MIME/GBK/CID/RFC2231 fixtures, sanitizer, config, 5 providers incl. SES UTF-8, Agent API prefix/rate-limit/revoke, multi-user isolation, R2 + D1 chunked attachment roundtrip) |
 | Clean-room reproduction | Ran on a fresh 4 vCPU / 8 GiB box (`git clone` → `node scripts/build.mjs` → `node --test`) → **31/31 pass, 0 npm deps** |
 | Local Worker run | `wrangler dev` real D1: login, inbox schema bootstrap, alias ledger, advanced search, agent token CRUD all 200 |
 | Live Cloudflare deploy | `wrangler deploy` → 329 KiB (75 KiB gzip), Worker live, `/`, `/health`, `/manifest.webmanifest`, `/ui/login` all 200 |

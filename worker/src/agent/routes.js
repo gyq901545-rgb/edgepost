@@ -15,11 +15,23 @@
  *   POST /agent/tokens            create token           [admin]
  *   POST /agent/tokens/revoke     revoke token           [admin]
  */
-import { verifyToken, createToken, listTokens, revokeToken, canReadPrefix, hasPerm } from "./tokens.js";
+import { verifyToken, createToken, listTokens, revokeToken, canReadPrefix, hasPerm, buildPrefixSqlClause } from "./tokens.js";
 import { sanitizeForLLM } from "./sanitize.js";
 
 function json(data, status = 200) {
-  return Response.json(data, { status, "Cache-Control": "no-store" });
+  return Response.json(data, { status, headers: { "Cache-Control": "no-store" } });
+}
+
+function resolveRequestedPrefixes(identity, queryPrefix) {
+  const q = String(queryPrefix || "").trim().toLowerCase();
+  const scope = Array.isArray(identity.prefixes) && identity.prefixes.length ? identity.prefixes : ["*"];
+  if (!q || q === "*") {
+    return { ok: true, prefixes: scope };
+  }
+  if (!scope.includes("*") && !canReadPrefix(identity, q)) {
+    return { ok: false, status: 403, error: "requested prefix outside this token's scope" };
+  }
+  return { ok: true, prefixes: [q] };
 }
 
 function sinceMs(url, fallbackMinutes = 30) {
@@ -29,13 +41,14 @@ function sinceMs(url, fallbackMinutes = 30) {
   return Date.now() - Math.max(1, Math.min(min, 10080)) * 60000;
 }
 
-async function latestRows(db, { prefix, since, limit, onlyOtp, onlyAction }) {
+async function latestRows(db, { prefixes, since, limit, onlyOtp, onlyAction }) {
   const lim = Math.max(1, Math.min(Number(limit) || 5, 50));
   const where = ["received_at >= ?", "folder != 'trash'"];
   const binds = [since];
-  if (prefix && prefix !== "*") {
-    where.push("(lower(recipient) = ? OR lower(recipient) LIKE ?)");
-    binds.push(prefix.toLowerCase(), `${prefix.toLowerCase()}-%`);
+  const clause = buildPrefixSqlClause(prefixes, "recipient");
+  if (clause.sql) {
+    where.push(clause.sql);
+    binds.push(...clause.binds);
   }
   if (onlyOtp) where.push("otp_code != ''");
   if (onlyAction) where.push("links_json LIKE '%\"is_action\":true%'");
@@ -90,18 +103,29 @@ export async function handleAgentRoute(request, env, cfg, url, deps) {
   await ensureSchema(db);
 
   // ── token management (admin) ────────────────────────────────────────────
+  async function requireAdmin() {
+    const res = await authorizedAdmin(request);
+    if (res === true) return null;
+    if (res && typeof res === "object" && res.ok) return null;
+    const status = res && typeof res === "object" && res.status ? res.status : 401;
+    const err = res && typeof res === "object" && res.error ? res.error : "unauthorized";
+    return json({ ok: false, error: err }, status);
+  }
   if (path === "/agent/tokens" && request.method === "GET") {
-    if (!(await authorizedAdmin(request))) return json({ ok: false, error: "unauthorized" }, 401);
+    const denied = await requireAdmin();
+    if (denied) return denied;
     return json({ ok: true, items: await listTokens(db) });
   }
   if (path === "/agent/tokens" && request.method === "POST") {
-    if (!(await authorizedAdmin(request))) return json({ ok: false, error: "unauthorized" }, 401);
+    const denied = await requireAdmin();
+    if (denied) return denied;
     const body = await request.json().catch(() => ({}));
     const created = await createToken(db, { name: body.name, prefixes: body.prefixes, perms: body.perms });
     return json({ ok: true, ...created, warning: "store this token now; it is not recoverable" });
   }
   if (path === "/agent/tokens/revoke" && request.method === "POST") {
-    if (!(await authorizedAdmin(request))) return json({ ok: false, error: "unauthorized" }, 401);
+    const denied = await requireAdmin();
+    if (denied) return denied;
     const body = await request.json().catch(() => ({}));
     const changed = await revokeToken(db, body.id || body.key_id);
     return json({ ok: changed > 0, revoked: changed });
@@ -117,9 +141,10 @@ export async function handleAgentRoute(request, env, cfg, url, deps) {
 
   if (path === "/agent/latest" && request.method === "GET") {
     if (!hasPerm(identity, "read")) return json({ ok: false, error: "token lacks 'read' permission" }, 403);
-    const prefix = identity.prefixes.includes("*") ? url.searchParams.get("prefix") || "*" : identity.prefixes[0];
+    const scope = resolveRequestedPrefixes(identity, url.searchParams.get("prefix"));
+    if (!scope.ok) return json({ ok: false, error: scope.error }, scope.status);
     const rows = await latestRows(db, {
-      prefix,
+      prefixes: scope.prefixes,
       since: sinceMs(url),
       limit: url.searchParams.get("limit"),
       onlyOtp: url.searchParams.get("has_otp") === "1",
@@ -131,13 +156,14 @@ export async function handleAgentRoute(request, env, cfg, url, deps) {
 
   if (path === "/agent/otp" && request.method === "GET") {
     if (!hasPerm(identity, "otp")) return json({ ok: false, error: "token lacks 'otp' permission" }, 403);
-    const prefix = identity.prefixes.includes("*") ? url.searchParams.get("prefix") || "*" : identity.prefixes[0];
+    const scope = resolveRequestedPrefixes(identity, url.searchParams.get("prefix"));
+    if (!scope.ok) return json({ ok: false, error: scope.error }, scope.status);
     const since = sinceMs(url, 10);
     // Optional long-poll: wait up to `wait_ms` for a fresh OTP.
     const waitMs = Math.max(0, Math.min(Number(url.searchParams.get("wait_ms") || 0), 25000));
     const deadline = Date.now() + waitMs;
     for (;;) {
-      const rows = await latestRows(db, { prefix, since, limit: 10, onlyOtp: true });
+      const rows = await latestRows(db, { prefixes: scope.prefixes, since, limit: 10, onlyOtp: true });
       const hit = rows.find((r) => canReadPrefix(identity, r.recipient) && r.otp_code);
       if (hit) {
         return json({
@@ -158,8 +184,9 @@ export async function handleAgentRoute(request, env, cfg, url, deps) {
 
   if (path === "/agent/links" && request.method === "GET") {
     if (!hasPerm(identity, "links")) return json({ ok: false, error: "token lacks 'links' permission" }, 403);
-    const prefix = identity.prefixes.includes("*") ? url.searchParams.get("prefix") || "*" : identity.prefixes[0];
-    const rows = await latestRows(db, { prefix, since: sinceMs(url, 30), limit: 10, onlyAction: true });
+    const scope = resolveRequestedPrefixes(identity, url.searchParams.get("prefix"));
+    if (!scope.ok) return json({ ok: false, error: scope.error }, scope.status);
+    const rows = await latestRows(db, { prefixes: scope.prefixes, since: sinceMs(url, 30), limit: 10, onlyAction: true });
     const items = rows
       .filter((r) => canReadPrefix(identity, r.recipient))
       .map((r) => {
@@ -172,22 +199,31 @@ export async function handleAgentRoute(request, env, cfg, url, deps) {
   if (path === "/agent/send" && request.method === "POST") {
     if (!hasPerm(identity, "send")) return json({ ok: false, error: "token lacks 'send' permission" }, 403);
     const body = await request.json().catch(() => ({}));
-    const fromAddress = String(body.from || "").toLowerCase();
+    const fromAddress = String(body.from || "").trim().toLowerCase();
     if (!fromAddress.includes("@") || !fromAddress.endsWith(`@${cfg.domain}`)) {
       return json({ ok: false, error: `from must be an @${cfg.domain} address` }, 400);
     }
     if (!canReadPrefix(identity, fromAddress)) {
       return json({ ok: false, error: "from address outside this token's prefix scope" }, 403);
     }
+    const toList = (Array.isArray(body.to) ? body.to : [String(body.to || "")])
+      .map((x) => String(x || "").trim())
+      .filter(Boolean);
+    const subject = String(body.subject || "").trim();
+    const text = String(body.text || "");
+    const html = String(body.html || "");
+    if (!toList.length || !subject || (!text && !html)) {
+      return json({ ok: false, error: "require to, subject, and text/html" }, 400);
+    }
     if (deps.sendMail) {
       const r = await deps.sendMail({
         from: body.from_name ? `${body.from_name} <${fromAddress}>` : fromAddress,
-        to: Array.isArray(body.to) ? body.to : [String(body.to || "")].filter(Boolean),
+        to: toList,
         cc: Array.isArray(body.cc) ? body.cc : [],
         bcc: Array.isArray(body.bcc) ? body.bcc : [],
-        subject: String(body.subject || ""),
-        text: String(body.text || ""),
-        html: String(body.html || ""),
+        subject,
+        text,
+        html,
         replyTo: fromAddress,
         headers: body.in_reply_to ? { "In-Reply-To": String(body.in_reply_to) } : {},
       });

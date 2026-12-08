@@ -10,6 +10,7 @@ import {
   normalizeMessageId,
   sanitizeFilename,
 } from "../worker/src/mail/mime.js";
+import { buildEmlFromRow } from "../worker/src/helpers.js";
 
 const CRLF = "\r\n";
 
@@ -139,4 +140,84 @@ test("sanitizeFilename removes path traversal characters", () => {
   const name = sanitizeFilename("../../etc/passwd.pdf", "application/pdf", 1);
   assert.ok(!name.includes("/"));
   assert.ok(!name.includes(".."));
+});
+
+test("decodes GBK base64 Chinese email body cleanly", () => {
+  // GBK bytes for "验证码：654321"
+  const gbkBytes = Buffer.from([0xd1, 0xe9, 0xd6, 0xa4, 0xc2, 0xeb, 0xa3, 0xba, 0x36, 0x35, 0x34, 0x33, 0x32, 0x31]);
+  const raw = mime([
+    "From: notice@bank.cn",
+    "To: finance@example.com",
+    "Subject: GBK Test",
+    'Content-Type: text/plain; charset="gbk"',
+    "Content-Transfer-Encoding: base64",
+    "",
+    gbkBytes.toString("base64"),
+  ]);
+  const out = extractFromMime(raw);
+  assert.match(out.text, /验证码：654321/);
+  assert.equal(extractOtp(out.headers.subject, out.text), "654321");
+});
+
+test("parses nested multipart/mixed -> multipart/related -> multipart/alternative with CID image + RFC2231 filename", () => {
+  const pngB64 = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]).toString("base64");
+  const pdfB64 = Buffer.from("%PDF-1.4 test").toString("base64");
+  const raw = mime([
+    "From: billing@vendor.test",
+    "To: ops@example.com",
+    "Subject: Nested invoice",
+    'Content-Type: multipart/mixed; boundary="OUTER"',
+    "",
+    "--OUTER",
+    'Content-Type: multipart/related; boundary="REL"',
+    "",
+    "--REL",
+    'Content-Type: multipart/alternative; boundary="ALT"',
+    "",
+    "--ALT",
+    "Content-Type: text/plain; charset=utf-8",
+    "",
+    "Plain fallback",
+    "--ALT",
+    "Content-Type: text/html; charset=utf-8",
+    "",
+    '<p>Logo: <img src="cid:logo1@vendor.test" /></p><a href="https://vendor.test/pay?inv=99">Pay Invoice</a>',
+    "--ALT--",
+    "--REL",
+    'Content-Type: image/png; name="logo.png"',
+    "Content-Disposition: inline; filename=\"logo.png\"",
+    "Content-ID: <logo1@vendor.test>",
+    "Content-Transfer-Encoding: base64",
+    "",
+    pngB64,
+    "--REL--",
+    "--OUTER",
+    "Content-Type: application/pdf",
+    "Content-Disposition: attachment; filename*=UTF-8''%E8%B4%A6%E5%8D%95.pdf",
+    "Content-Transfer-Encoding: base64",
+    "",
+    pdfB64,
+    "--OUTER--",
+  ]);
+  const out = extractFromMime(raw);
+  assert.equal(out.text.trim(), "Plain fallback");
+  assert.match(out.html, /cid:logo1@vendor\.test/);
+  assert.equal(out.attachments.length, 2);
+  const inlineImg = out.attachments.find((a) => a.is_inline === 1);
+  const regularPdf = out.attachments.find((a) => a.is_inline === 0);
+  assert.ok(inlineImg, "inline cid image extracted");
+  assert.equal(inlineImg.content_id, "logo1@vendor.test");
+  assert.ok(regularPdf, "regular pdf extracted");
+  assert.equal(regularPdf.filename, "账单.pdf");
+});
+
+test("buildEmlFromRow uses configured domain and clean EdgePost boundary", () => {
+  const eml = buildEmlFromRow(
+    { id: 42, sender: "a@b.com", recipient: "u@mydomain.org", subject: "Hello", text_body: "hi", html_body: "<p>hi</p>", received_at: 1700000000000 },
+    [],
+    "mydomain.org"
+  );
+  assert.match(eml, /Message-ID: <edgepost-42@mydomain\.org>/);
+  assert.match(eml, /EdgePostAlt_42/);
+  assert.ok(!/qsafe/i.test(eml));
 });

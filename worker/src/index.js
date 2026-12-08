@@ -4,6 +4,18 @@ import { sendEmail, providerStatus } from "./providers/index.js";
 import { handleAgentRoute } from "./agent/routes.js";
 import { dispatchAgentWebhook } from "./agent/webhook.js";
 import {
+  COOKIE_NAME,
+  authenticateLogin,
+  signSessionCookie,
+  verifySessionCookie,
+  resolveAuthUser,
+  isAdmin,
+  isUnrestricted,
+  isMultiUserEnabled,
+  userCanAccessAddress,
+  userRecipientSql,
+} from "./auth.js";
+import {
   MAX_INLINE_CID_EMBED_BYTES,
   computeThreadKey,
   decodeHtmlEntities,
@@ -41,72 +53,7 @@ import {
   dispatchNotifications,
 } from "./helpers.js";
 
-const COOKIE_NAME = "edgepost_session";
-const LEGACY_COOKIE_NAME = "qsafe_mail_session";
-let _schemaReady = false;
-
-function timingSafeEqual(a, b) {
-  if (typeof a !== "string" || typeof b !== "string") return false;
-  const enc = new TextEncoder();
-  const ba = enc.encode(a);
-  const bb = enc.encode(b);
-  if (ba.length !== bb.length) return false;
-  let diff = 0;
-  for (let i = 0; i < ba.length; i++) diff |= ba[i] ^ bb[i];
-  return diff === 0;
-}
-
-async function hmacHex(secret, message) {
-  const enc = new TextEncoder();
-  const key = await crypto.subtle.importKey(
-    "raw",
-    enc.encode(secret),
-    { name: "HMAC", hash: "SHA-256" },
-    false,
-    ["sign"]
-  );
-  const sig = await crypto.subtle.sign("HMAC", key, enc.encode(message));
-  return [...new Uint8Array(sig)].map((b) => b.toString(16).padStart(2, "0")).join("");
-}
-
-async function signSession(ts, env) {
-  const secret = env.SESSION_SECRET || env.MAIL_API_TOKEN || "";
-  const hex = await hmacHex(secret, `qsafe-mail:${ts}`);
-  return `${ts}.${hex}`;
-}
-
-async function verifyCookie(request, env) {
-  const secret = env.SESSION_SECRET || env.MAIL_API_TOKEN || "";
-  if (!secret) return false;
-  const raw = request.headers.get("Cookie") || "";
-  const parts = raw.split(";").map((s) => s.trim());
-  let val = "";
-  for (const name of [COOKIE_NAME, LEGACY_COOKIE_NAME]) {
-    for (const p of parts) {
-      if (p.startsWith(`${name}=`)) {
-        val = p.slice(name.length + 1);
-        break;
-      }
-    }
-    if (val) break;
-  }
-  if (!val || !val.includes(".")) return false;
-  const [tsStr, sig] = val.split(".", 2);
-  if (!/^\d+$/.test(tsStr)) return false;
-  const ts = Number(tsStr);
-  if (Math.abs(Math.floor(Date.now() / 1000) - ts) > 35 * 86400) return false;
-  const expected = await hmacHex(secret, `qsafe-mail:${ts}`);
-  return timingSafeEqual(sig, expected);
-}
-
-async function authorized(request, env) {
-  const secret = env.MAIL_API_TOKEN;
-  const auth = request.headers.get("Authorization") || "";
-  if (secret && auth.startsWith("Bearer ") && timingSafeEqual(auth.slice(7).trim(), secret)) {
-    return true;
-  }
-  return await verifyCookie(request, env);
-}
+const _readyDbs = new WeakSet();
 
 
 
@@ -378,7 +325,7 @@ async function translateHtmlPreservingStructure(rawHtml, targetLang = "zh-CN", e
 }
 
 async function ensureSchema(db) {
-  if (_schemaReady) return;
+  if (_readyDbs.has(db)) return;
   await db
     .prepare(
       `CREATE TABLE IF NOT EXISTS inbound_emails (
@@ -609,7 +556,7 @@ async function ensureSchema(db) {
   await db
     .prepare(`CREATE INDEX IF NOT EXISTS idx_sent_thread_key ON sent_emails(thread_key, sent_at DESC)`)
     .run();
-  _schemaReady = true;
+  _readyDbs.add(db);
 }
 
 async function fetchEmailAttachmentsPayload(db, emailId) {
@@ -1122,9 +1069,17 @@ export default {
     const path = url.pathname;
 
     if (request.method === "GET" && (path === "/" || path === "/index.html")) {
-      return new Response(renderIndexHtml({ title: cfg.brandTitle, short: cfg.brandShort, domain: cfg.domain, defaultFromName: cfg.defaultFromName }), {
-        headers: { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" },
-      });
+      return new Response(
+        renderIndexHtml({
+          title: cfg.brandTitle,
+          short: cfg.brandShort,
+          domain: cfg.domain,
+          defaultFromName: cfg.defaultFromName,
+          provider: cfg.provider,
+          maxAttachmentMb: Math.round(cfg.limits.maxBytesPerAtt / 1024 / 1024),
+        }),
+        { headers: { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" } }
+      );
     }
 
     if (request.method === "GET" && path === "/manifest.webmanifest") {
@@ -1160,20 +1115,26 @@ export default {
     }
 
     if (request.method === "GET" && path === "/ui/me") {
-      return Response.json({ authenticated: await verifyCookie(request, env) });
+      const sessionUser = await verifySessionCookie(request, env, cfg);
+      return Response.json(
+        {
+          authenticated: Boolean(sessionUser),
+          multi_user: isMultiUserEnabled(cfg),
+          user: sessionUser ? { email: sessionUser.email, role: sessionUser.role, prefixes: sessionUser.prefixes } : null,
+        },
+        { headers: { "Cache-Control": "no-store" } }
+      );
     }
 
     if (request.method === "POST" && path === "/ui/login") {
       const body = await request.json().catch(() => ({}));
-      const pw = String(body.password || "").trim();
-      const expected = String(env.WEB_PASSWORD || "").trim();
-      if (!expected || !timingSafeEqual(pw, expected)) {
-        return Response.json({ ok: false, error: "密码不正确" }, { status: 401 });
+      const authRes = authenticateLogin(cfg, env, { email: body.email, password: body.password });
+      if (!authRes.ok) {
+        return Response.json({ ok: false, error: authRes.error }, { status: 401 });
       }
-      const ts = Math.floor(Date.now() / 1000);
-      const tok = await signSession(ts, env);
+      const tok = await signSessionCookie(authRes.user, env);
       return Response.json(
-        { ok: true },
+        { ok: true, user: authRes.user },
         {
           headers: {
             "Set-Cookie": `${COOKIE_NAME}=${tok}; HttpOnly; SameSite=Lax; Path=/; Max-Age=2592000; Secure`,
@@ -1199,7 +1160,12 @@ export default {
       const agentRes = await handleAgentRoute(request, env, cfg, url, {
         db: env.MAIL_DB,
         ensureSchema,
-        authorizedAdmin: (req) => authorized(req, env),
+        authorizedAdmin: async (req) => {
+          const u = await resolveAuthUser(req, env, cfg);
+          if (!u) return { ok: false, status: 401, error: "unauthorized" };
+          if (!isAdmin(u)) return { ok: false, status: 403, error: "admin role required" };
+          return { ok: true, user: u };
+        },
         sendMail: async (msg) => {
           const out = await sendEmail(env, cfg, msg);
           if (out.ok) {
@@ -1232,9 +1198,13 @@ export default {
       if (agentRes) return agentRes;
     }
 
-    if (!(await authorized(request, env))) {
+    const user = await resolveAuthUser(request, env, cfg);
+    if (!user) {
       return Response.json({ ok: false, error: "unauthorized" }, { status: 401 });
     }
+    const scopeSql = userRecipientSql(user, "recipient");
+    const scopeWhere = scopeSql.sql ? `WHERE ${scopeSql.sql}` : "";
+    const scopeAnd = scopeSql.sql ? `AND ${scopeSql.sql}` : "";
 
     await ensureSchema(env.MAIL_DB);
 
@@ -1252,6 +1222,10 @@ export default {
       const parsedQ = parseSearchQuery(qFilter);
       const whereClauses = [];
       const binds = [];
+      if (scopeSql.sql) {
+        whereClauses.push(scopeSql.sql);
+        binds.push(...scopeSql.binds);
+      }
 
       // Folder scoping (if searching across all or specific folder)
       if (folderParam === "starred") {
@@ -1330,10 +1304,20 @@ export default {
              SUM(CASE WHEN folder = 'archive' THEN 1 ELSE 0 END) AS archive_total,
              SUM(CASE WHEN folder = 'spam' THEN 1 ELSE 0 END) AS spam_total,
              SUM(CASE WHEN folder = 'trash' THEN 1 ELSE 0 END) AS trash_total
-           FROM inbound_emails`
-        ).first(),
-        env.MAIL_DB.prepare(`SELECT COUNT(*) AS cnt FROM mail_drafts`).first(),
-        env.MAIL_DB.prepare(`SELECT DISTINCT labels_json FROM inbound_emails WHERE labels_json != '[]' AND labels_json != '' LIMIT 200`).all(),
+           FROM inbound_emails ${scopeWhere}`
+        )
+          .bind(...scopeSql.binds)
+          .first(),
+        isUnrestricted(user)
+          ? env.MAIL_DB.prepare(`SELECT COUNT(*) AS cnt FROM mail_drafts`).first()
+          : env.MAIL_DB.prepare(`SELECT from_prefix FROM mail_drafts`).all().then((r) => ({
+              cnt: (r.results || []).filter((d) => userCanAccessAddress(user, d.from_prefix)).length,
+            })),
+        env.MAIL_DB.prepare(
+          `SELECT DISTINCT labels_json FROM inbound_emails WHERE labels_json != '[]' AND labels_json != '' ${scopeAnd} LIMIT 200`
+        )
+          .bind(...scopeSql.binds)
+          .all(),
       ]);
 
       const total = Number(countRow?.cnt || 0);
@@ -1433,7 +1417,9 @@ export default {
       const ids = [...new Set(rawIds.map((x) => Number(x)).filter((x) => Number.isInteger(x) && x > 0))].slice(0, 100);
       if (!ids.length) return Response.json({ ok: false, error: "require ids" }, { status: 400 });
       const ph = ids.map(() => "?").join(",");
-      const res = await env.MAIL_DB.prepare(`UPDATE inbound_emails SET is_starred = ? WHERE id IN (${ph})`).bind(val, ...ids).run();
+      const res = await env.MAIL_DB.prepare(`UPDATE inbound_emails SET is_starred = ? WHERE id IN (${ph}) ${scopeAnd}`)
+        .bind(val, ...ids, ...scopeSql.binds)
+        .run();
       return Response.json({ ok: true, updated: Number(res.meta?.changes || 0), is_starred: Boolean(val) });
     }
 
@@ -1448,8 +1434,8 @@ export default {
       if (!ids.length) return Response.json({ ok: false, error: "require ids" }, { status: 400 });
       const ph = ids.map(() => "?").join(",");
       const trashedAt = target === "trash" ? Date.now() : 0;
-      const res = await env.MAIL_DB.prepare(`UPDATE inbound_emails SET folder = ?, trashed_at = ? WHERE id IN (${ph})`)
-        .bind(target, trashedAt, ...ids)
+      const res = await env.MAIL_DB.prepare(`UPDATE inbound_emails SET folder = ?, trashed_at = ? WHERE id IN (${ph}) ${scopeAnd}`)
+        .bind(target, trashedAt, ...ids, ...scopeSql.binds)
         .run();
       return Response.json({ ok: true, updated: Number(res.meta?.changes || 0), folder: target });
     }
@@ -1466,8 +1452,8 @@ export default {
         : null;
       let updated = 0;
       for (const id of ids) {
-        const r = await env.MAIL_DB.prepare(`SELECT labels_json FROM inbound_emails WHERE id = ?`).bind(id).first();
-        if (!r) continue;
+        const r = await env.MAIL_DB.prepare(`SELECT recipient, labels_json FROM inbound_emails WHERE id = ?`).bind(id).first();
+        if (!r || !userCanAccessAddress(user, r.recipient)) continue;
         let arr = parseLinksJson(r.labels_json).filter((x) => typeof x === "string" && x.trim());
         if (replaceLabels !== null) {
           arr = replaceLabels;
@@ -1487,15 +1473,17 @@ export default {
       const body = await request.json().catch(() => ({}));
       const isReadVal = body.is_read === false || body.is_read === 0 ? 0 : 1;
       if (body.all) {
-        const res = await env.MAIL_DB.prepare(`UPDATE inbound_emails SET is_read = ?`).bind(isReadVal).run();
+        const res = await env.MAIL_DB.prepare(`UPDATE inbound_emails SET is_read = ? ${scopeWhere}`)
+          .bind(isReadVal, ...scopeSql.binds)
+          .run();
         return Response.json({ ok: true, updated: Number(res.meta?.changes || 0), is_read: Boolean(isReadVal) });
       }
       const rawIds = Array.isArray(body.ids) ? body.ids : [];
       const ids = [...new Set(rawIds.map((x) => Number(x)).filter((x) => Number.isInteger(x) && x > 0))].slice(0, 100);
       if (!ids.length) return Response.json({ ok: false, error: "require ids or all:true" }, { status: 400 });
       const ph = ids.map(() => "?").join(",");
-      const res = await env.MAIL_DB.prepare(`UPDATE inbound_emails SET is_read = ? WHERE id IN (${ph})`)
-        .bind(isReadVal, ...ids)
+      const res = await env.MAIL_DB.prepare(`UPDATE inbound_emails SET is_read = ? WHERE id IN (${ph}) ${scopeAnd}`)
+        .bind(isReadVal, ...ids, ...scopeSql.binds)
         .run();
       return Response.json({ ok: true, updated: Number(res.meta?.changes || 0), is_read: Boolean(isReadVal) });
     }
@@ -1504,24 +1492,34 @@ export default {
       const body = await request.json().catch(() => ({}));
       const hard = Boolean(body.hard);
       if (body.empty_trash) {
-        const trashIdsRes = await env.MAIL_DB.prepare(`SELECT id FROM inbound_emails WHERE folder = 'trash'`).all();
+        const trashIdsRes = await env.MAIL_DB.prepare(`SELECT id FROM inbound_emails WHERE folder = 'trash' ${scopeAnd}`)
+          .bind(...scopeSql.binds)
+          .all();
         const tIds = (trashIdsRes.results || []).map((r) => r.id);
         await deleteAttachmentsForEmailIds(env.MAIL_DB, env, tIds);
-        const res = await env.MAIL_DB.prepare(`DELETE FROM inbound_emails WHERE folder = 'trash'`).run();
+        const res = await env.MAIL_DB.prepare(`DELETE FROM inbound_emails WHERE folder = 'trash' ${scopeAnd}`)
+          .bind(...scopeSql.binds)
+          .run();
         return Response.json({ ok: true, deleted: Number(res.meta?.changes || 0), hard: true });
       }
       if (body.older_than_days !== undefined) {
         const days = Math.max(Number(body.older_than_days || 30), 1);
         const cutoff = Date.now() - days * 86400 * 1000;
-        const oldIdsRes = await env.MAIL_DB.prepare(`SELECT id FROM inbound_emails WHERE received_at < ?`).bind(cutoff).all();
+        const oldIdsRes = await env.MAIL_DB.prepare(`SELECT id FROM inbound_emails WHERE received_at < ? ${scopeAnd}`)
+          .bind(cutoff, ...scopeSql.binds)
+          .all();
         const oldIds = (oldIdsRes.results || []).map((r) => r.id);
         if (hard) {
           await deleteAttachmentsForEmailIds(env.MAIL_DB, env, oldIds);
-          const res = await env.MAIL_DB.prepare(`DELETE FROM inbound_emails WHERE received_at < ?`).bind(cutoff).run();
+          const res = await env.MAIL_DB.prepare(`DELETE FROM inbound_emails WHERE received_at < ? ${scopeAnd}`)
+            .bind(cutoff, ...scopeSql.binds)
+            .run();
           return Response.json({ ok: true, deleted: Number(res.meta?.changes || 0), hard: true });
         }
-        const res = await env.MAIL_DB.prepare(`UPDATE inbound_emails SET folder = 'trash', trashed_at = ? WHERE received_at < ? AND folder != 'trash'`)
-          .bind(Date.now(), cutoff)
+        const res = await env.MAIL_DB.prepare(
+          `UPDATE inbound_emails SET folder = 'trash', trashed_at = ? WHERE received_at < ? AND folder != 'trash' ${scopeAnd}`
+        )
+          .bind(Date.now(), cutoff, ...scopeSql.binds)
           .run();
         return Response.json({ ok: true, deleted: Number(res.meta?.changes || 0), hard: false });
       }
@@ -1530,12 +1528,18 @@ export default {
       if (!ids.length) return Response.json({ ok: false, error: "require ids, older_than_days, or empty_trash" }, { status: 400 });
       const ph = ids.map(() => "?").join(",");
       if (hard) {
-        await deleteAttachmentsForEmailIds(env.MAIL_DB, env, ids);
-        const res = await env.MAIL_DB.prepare(`DELETE FROM inbound_emails WHERE id IN (${ph})`).bind(...ids).run();
+        const ownedRes = await env.MAIL_DB.prepare(`SELECT id FROM inbound_emails WHERE id IN (${ph}) ${scopeAnd}`)
+          .bind(...ids, ...scopeSql.binds)
+          .all();
+        const ownedIds = (ownedRes.results || []).map((r) => r.id);
+        if (!ownedIds.length) return Response.json({ ok: true, deleted: 0, hard: true });
+        const oph = ownedIds.map(() => "?").join(",");
+        await deleteAttachmentsForEmailIds(env.MAIL_DB, env, ownedIds);
+        const res = await env.MAIL_DB.prepare(`DELETE FROM inbound_emails WHERE id IN (${oph})`).bind(...ownedIds).run();
         return Response.json({ ok: true, deleted: Number(res.meta?.changes || 0), hard: true });
       }
-      const res = await env.MAIL_DB.prepare(`UPDATE inbound_emails SET folder = 'trash', trashed_at = ? WHERE id IN (${ph})`)
-        .bind(Date.now(), ...ids)
+      const res = await env.MAIL_DB.prepare(`UPDATE inbound_emails SET folder = 'trash', trashed_at = ? WHERE id IN (${ph}) ${scopeAnd}`)
+        .bind(Date.now(), ...ids, ...scopeSql.binds)
         .run();
       return Response.json({ ok: true, deleted: Number(res.meta?.changes || 0), hard: false });
     }
@@ -1547,6 +1551,7 @@ export default {
       const force = Boolean(body && body.force);
       const row = await env.MAIL_DB.prepare(`SELECT * FROM inbound_emails WHERE id = ?`).bind(id).first();
       if (!row) return Response.json({ ok: false, error: "not found" }, { status: 404 });
+      if (!userCanAccessAddress(user, row.recipient)) return Response.json({ ok: false, error: "forbidden" }, { status: 403 });
       try {
         const item = await translateAndPersistRow(env.MAIL_DB, row, force, env);
         const [{ attachments, inlineCidMap }, threadMessages] = await Promise.all([
@@ -1570,10 +1575,10 @@ export default {
       if (!ids.length) return Response.json({ ok: true, results: {} });
       const placeholders = ids.map(() => "?").join(",");
       const rowsRes = await env.MAIL_DB.prepare(
-        `SELECT id, subject, substr(text_body, 1, 280) AS snippet, subject_zh, snippet_zh, links_json, detected_lang
-         FROM inbound_emails WHERE id IN (${placeholders})`
+        `SELECT id, recipient, subject, substr(text_body, 1, 280) AS snippet, subject_zh, snippet_zh, links_json, detected_lang
+         FROM inbound_emails WHERE id IN (${placeholders}) ${scopeAnd}`
       )
-        .bind(...ids)
+        .bind(...ids, ...scopeSql.binds)
         .all();
       const rows = rowsRes.results || [];
       const toTranslate = [];
@@ -1675,6 +1680,7 @@ export default {
       if (!Number.isInteger(id)) return Response.json({ ok: false, error: "invalid id" }, { status: 400 });
       const row = await env.MAIL_DB.prepare(`SELECT * FROM inbound_emails WHERE id = ?`).bind(id).first();
       if (!row) return Response.json({ ok: false, error: "not found" }, { status: 404 });
+      if (!userCanAccessAddress(user, row.recipient)) return Response.json({ ok: false, error: "forbidden" }, { status: 403 });
       const attRows = await env.MAIL_DB.prepare(
         `SELECT id, filename, content_type, content_id, is_inline, stored, storage_mode, storage_key, data_base64 FROM email_attachments WHERE email_id = ? ORDER BY id ASC`
       )
@@ -1686,7 +1692,7 @@ export default {
         const b64 = await loadAttachmentBase64(env.MAIL_DB, env, a);
         if (b64) fullAtts.push({ ...a, data_base64: b64 });
       }
-      const eml = buildEmlFromRow(row, fullAtts);
+      const eml = buildEmlFromRow(row, fullAtts, cfg.domain);
       const fname = `email-${id}.eml`;
       return new Response(eml, {
         status: 200,
@@ -1703,6 +1709,7 @@ export default {
       if (!Number.isInteger(id)) return Response.json({ ok: false, error: "invalid id" }, { status: 400 });
       const row = await env.MAIL_DB.prepare(`SELECT * FROM inbound_emails WHERE id = ?`).bind(id).first();
       if (!row) return Response.json({ ok: false, error: "not found" }, { status: 404 });
+      if (!userCanAccessAddress(user, row.recipient)) return Response.json({ ok: false, error: "forbidden" }, { status: 403 });
       const peek = url.searchParams.get("peek") === "1" || url.searchParams.get("peek") === "true";
       if (!peek && !row.is_read) {
         await env.MAIL_DB.prepare(`UPDATE inbound_emails SET is_read = 1 WHERE id = ?`).bind(id).run();
@@ -1730,8 +1737,15 @@ export default {
         .bind(attId)
         .first();
       if (!row) return Response.json({ ok: false, error: "attachment not found" }, { status: 404 });
+      if (!isUnrestricted(user)) {
+        const parent = await env.MAIL_DB.prepare(`SELECT recipient FROM inbound_emails WHERE id = ?`).bind(row.email_id).first();
+        if (!parent || !userCanAccessAddress(user, parent.recipient)) {
+          return Response.json({ ok: false, error: "forbidden" }, { status: 403 });
+        }
+      }
       if (!row.stored) {
-        return Response.json({ ok: false, error: "附件超出云端直存上限（>12MB），请前往转发邮箱查看原件" }, { status: 410 });
+        const maxMb = Math.round(cfg.limits.maxBytesPerAtt / 1024 / 1024);
+        return Response.json({ ok: false, error: `附件超出云端直存上限（>${maxMb}MB），请前往转发邮箱查看原件` }, { status: 410 });
       }
       const bytes = await loadAttachmentBytes(env.MAIL_DB, env, row);
       if (!bytes) {
@@ -1761,29 +1775,28 @@ export default {
     if (request.method === "GET" && (path === "/latest" || path === "/links")) {
       const toFilter = (url.searchParams.get("to") || "").trim().toLowerCase();
       const requireLinks = path === "/links";
-      let row;
+      const conds = [];
+      const b = [];
+      if (scopeSql.sql) {
+        conds.push(scopeSql.sql);
+        b.push(...scopeSql.binds);
+      }
       if (toFilter) {
         const pattern = toFilter.includes("@") ? toFilter : `${toFilter}@%`;
-        row = await env.MAIL_DB.prepare(
-          `SELECT id, recipient, sender, subject, otp_code, links_json,
-                  (CASE WHEN length(html_body) > 0 THEN 1 ELSE 0 END) AS has_html,
-                  substr(text_body, 1, 600) AS snippet, received_at
-           FROM inbound_emails
-           WHERE recipient LIKE ? ${requireLinks ? "AND links_json != '[]' AND links_json != ''" : ""}
-           ORDER BY received_at DESC LIMIT 1`
-        )
-          .bind(pattern)
-          .first();
-      } else {
-        row = await env.MAIL_DB.prepare(
-          `SELECT id, recipient, sender, subject, otp_code, links_json,
-                  (CASE WHEN length(html_body) > 0 THEN 1 ELSE 0 END) AS has_html,
-                  substr(text_body, 1, 600) AS snippet, received_at
-           FROM inbound_emails
-           ${requireLinks ? "WHERE links_json != '[]' AND links_json != ''" : ""}
-           ORDER BY received_at DESC LIMIT 1`
-        ).first();
+        conds.push(`lower(recipient) LIKE ?`);
+        b.push(pattern);
       }
+      if (requireLinks) conds.push(`links_json != '[]' AND links_json != ''`);
+      const wSql = conds.length ? `WHERE ${conds.join(" AND ")}` : "";
+      const row = await env.MAIL_DB.prepare(
+        `SELECT id, recipient, sender, subject, otp_code, links_json,
+                (CASE WHEN length(html_body) > 0 THEN 1 ELSE 0 END) AS has_html,
+                substr(text_body, 1, 600) AS snippet, received_at
+         FROM inbound_emails ${wSql}
+         ORDER BY received_at DESC LIMIT 1`
+      )
+        .bind(...b)
+        .first();
       if (!row) return Response.json({ ok: false, error: "no matching email found" }, { status: 404 });
       const links = parseLinksJson(row.links_json);
       const actionLinks = links.filter((l) => l && l.is_action);
@@ -1805,23 +1818,24 @@ export default {
 
     if (request.method === "GET" && path === "/otp") {
       const toFilter = (url.searchParams.get("to") || "").trim().toLowerCase();
-      let row;
+      const conds = [`(otp_code != '' OR (links_json != '[]' AND links_json != ''))`];
+      const b = [];
+      if (scopeSql.sql) {
+        conds.push(scopeSql.sql);
+        b.push(...scopeSql.binds);
+      }
       if (toFilter) {
         const pattern = toFilter.includes("@") ? toFilter : `${toFilter}@%`;
-        row = await env.MAIL_DB.prepare(
-          `SELECT id, recipient, sender, subject, otp_code, links_json, substr(text_body, 1, 300) AS snippet, received_at
-           FROM inbound_emails WHERE recipient LIKE ? AND (otp_code != '' OR (links_json != '[]' AND links_json != ''))
-           ORDER BY received_at DESC LIMIT 1`
-        )
-          .bind(pattern)
-          .first();
-      } else {
-        row = await env.MAIL_DB.prepare(
-          `SELECT id, recipient, sender, subject, otp_code, links_json, substr(text_body, 1, 300) AS snippet, received_at
-           FROM inbound_emails WHERE otp_code != '' OR (links_json != '[]' AND links_json != '')
-           ORDER BY received_at DESC LIMIT 1`
-        ).first();
+        conds.push(`lower(recipient) LIKE ?`);
+        b.push(pattern);
       }
+      const row = await env.MAIL_DB.prepare(
+        `SELECT id, recipient, sender, subject, otp_code, links_json, substr(text_body, 1, 300) AS snippet, received_at
+         FROM inbound_emails WHERE ${conds.join(" AND ")}
+         ORDER BY received_at DESC LIMIT 1`
+      )
+        .bind(...b)
+        .first();
       if (!row) return Response.json({ ok: false, error: "no otp or link found" }, { status: 404 });
       const links = parseLinksJson(row.links_json);
       const actionLinks = links.filter((l) => l && l.is_action);
@@ -1845,6 +1859,9 @@ export default {
       if (!Number.isInteger(sid) || sid <= 0) return Response.json({ ok: false, error: "invalid sent id" }, { status: 400 });
       const row = await env.MAIL_DB.prepare(`SELECT * FROM sent_emails WHERE id = ?`).bind(sid).first();
       if (!row) return Response.json({ ok: false, error: "not found" }, { status: 404 });
+      if (!userCanAccessAddress(user, extractEmailAddress(row.sender))) {
+        return Response.json({ ok: false, error: "forbidden" }, { status: 403 });
+      }
       return Response.json({
         ok: true,
         item: {
@@ -1866,9 +1883,10 @@ export default {
                 scheduled_at, in_reply_to, references_hdr, thread_key, attachments_json, receipt_id, sent_at
          FROM sent_emails ORDER BY sent_at DESC LIMIT ?`
       )
-        .bind(limit)
+        .bind(isUnrestricted(user) ? limit : Math.min(limit * 4, 200))
         .all();
-      const items = (res.results || []).map((r) => ({
+      const filteredSent = (res.results || []).filter((r) => userCanAccessAddress(user, extractEmailAddress(r.sender))).slice(0, limit);
+      const items = filteredSent.map((r) => ({
         ...r,
         cc: r.cc || "",
         bcc: r.bcc || "",
@@ -1917,6 +1935,9 @@ export default {
         if (!replyTo) replyTo = addr;
       }
       if (!from) from = cfg.defaultFrom;
+      if (!userCanAccessAddress(user, extractEmailAddress(from))) {
+        return Response.json({ ok: false, error: "当前账号无权使用该发件人前缀" }, { status: 403 });
+      }
       if (!to.length || !subject || (!text && !html)) {
         return Response.json({ ok: false, error: "require to, subject, and text/html" }, { status: 400 });
       }
@@ -1935,11 +1956,17 @@ export default {
       // Load forwarded original attachments directly from D1/chunks/R2
       for (const fid of forwardAttIds) {
         const attRow = await env.MAIL_DB.prepare(
-          `SELECT id, filename, content_type, size_bytes, stored, storage_mode, storage_key, data_base64 FROM email_attachments WHERE id = ?`
+          `SELECT id, email_id, filename, content_type, size_bytes, stored, storage_mode, storage_key, data_base64 FROM email_attachments WHERE id = ?`
         )
           .bind(fid)
           .first();
         if (!attRow || !attRow.stored) continue;
+        if (!isUnrestricted(user)) {
+          const parent = await env.MAIL_DB.prepare(`SELECT recipient FROM inbound_emails WHERE id = ?`).bind(attRow.email_id).first();
+          if (!parent || !userCanAccessAddress(user, parent.recipient)) {
+            return Response.json({ ok: false, error: "无权转发该附件" }, { status: 403 });
+          }
+        }
         const b64 = await loadAttachmentBase64(env.MAIL_DB, env, attRow);
         if (!b64) continue;
         totalAttB64Len += b64.length;
@@ -2063,6 +2090,9 @@ export default {
     if (request.method === "DELETE" && path.startsWith("/message/")) {
       const id = Number(path.slice("/message/".length));
       if (!Number.isInteger(id)) return Response.json({ ok: false, error: "invalid id" }, { status: 400 });
+      const row = await env.MAIL_DB.prepare(`SELECT recipient FROM inbound_emails WHERE id = ?`).bind(id).first();
+      if (!row) return Response.json({ ok: false, error: "not found" }, { status: 404 });
+      if (!userCanAccessAddress(user, row.recipient)) return Response.json({ ok: false, error: "forbidden" }, { status: 403 });
       const hard = url.searchParams.get("hard") === "1" || url.searchParams.get("hard") === "true";
       if (hard) {
         await deleteAttachmentsForEmailIds(env.MAIL_DB, env, [id]);
@@ -2075,19 +2105,28 @@ export default {
 
     // === Drafts ===
     if (request.method === "GET" && path === "/drafts") {
-      const res = await env.MAIL_DB.prepare(`SELECT * FROM mail_drafts ORDER BY updated_at DESC LIMIT 50`).all();
-      return Response.json({ ok: true, items: res.results || [] });
+      const res = await env.MAIL_DB.prepare(`SELECT * FROM mail_drafts ORDER BY updated_at DESC LIMIT 100`).all();
+      const items = (res.results || []).filter((d) => userCanAccessAddress(user, d.from_prefix)).slice(0, 50);
+      return Response.json({ ok: true, items });
     }
     if (request.method === "POST" && path === "/drafts") {
       const b = await request.json().catch(() => ({}));
       const now = Date.now();
       const id = Number(b.id || 0);
+      const fromPrefix = String(b.from_prefix || (user.prefixes?.[0] && user.prefixes[0] !== "*" ? user.prefixes[0] : "dev")).slice(0, 64);
+      if (!userCanAccessAddress(user, fromPrefix)) {
+        return Response.json({ ok: false, error: "当前账号无权使用该发件前缀" }, { status: 403 });
+      }
       if (id > 0) {
+        const existing = await env.MAIL_DB.prepare(`SELECT from_prefix FROM mail_drafts WHERE id = ?`).bind(id).first();
+        if (existing && !userCanAccessAddress(user, existing.from_prefix)) {
+          return Response.json({ ok: false, error: "forbidden" }, { status: 403 });
+        }
         await env.MAIL_DB.prepare(
           `UPDATE mail_drafts SET from_prefix=?, from_name=?, to_text=?, cc_text=?, bcc_text=?, subject=?, body_text=?, is_markdown=?, in_reply_to=?, references_hdr=?, scheduled_at=?, updated_at=? WHERE id=?`
         )
           .bind(
-            String(b.from_prefix || "dev").slice(0, 64),
+            fromPrefix,
             String(b.from_name || "").slice(0, 120),
             String(b.to_text || "").slice(0, 1000),
             String(b.cc_text || "").slice(0, 1000),
@@ -2109,7 +2148,7 @@ export default {
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       )
         .bind(
-          String(b.from_prefix || "dev").slice(0, 64),
+          fromPrefix,
           String(b.from_name || "").slice(0, 120),
           String(b.to_text || "").slice(0, 1000),
           String(b.cc_text || "").slice(0, 1000),
@@ -2128,6 +2167,10 @@ export default {
     if (request.method === "DELETE" && path.startsWith("/drafts/")) {
       const did = Number(path.slice("/drafts/".length));
       if (!Number.isInteger(did)) return Response.json({ ok: false, error: "invalid draft id" }, { status: 400 });
+      const existing = await env.MAIL_DB.prepare(`SELECT from_prefix FROM mail_drafts WHERE id = ?`).bind(did).first();
+      if (existing && !userCanAccessAddress(user, existing.from_prefix)) {
+        return Response.json({ ok: false, error: "forbidden" }, { status: 403 });
+      }
       await env.MAIL_DB.prepare(`DELETE FROM mail_drafts WHERE id = ?`).bind(did).run();
       return Response.json({ ok: true, deleted: did });
     }
@@ -2135,10 +2178,10 @@ export default {
     // === Alias Ledger & One-Click Block ===
     if (request.method === "GET" && path === "/aliases") {
       const res = await env.MAIL_DB.prepare(`SELECT * FROM mail_aliases ORDER BY created_at DESC LIMIT 200`).all();
-      return Response.json({
-        ok: true,
-        items: (res.results || []).map((r) => ({ ...r, is_blocked: Boolean(r.is_blocked) })),
-      });
+      const items = (res.results || [])
+        .filter((r) => userCanAccessAddress(user, r.address))
+        .map((r) => ({ ...r, is_blocked: Boolean(r.is_blocked) }));
+      return Response.json({ ok: true, items });
     }
     if (request.method === "POST" && path === "/aliases") {
       const b = await request.json().catch(() => ({}));
@@ -2149,6 +2192,9 @@ export default {
       const addrDomain = atIdx > 0 ? address.slice(atIdx + 1) : "";
       if (!address || addrDomain !== cfg.domain || !/^[a-z0-9._+-]+$/.test(localPart)) {
         return Response.json({ ok: false, error: `请输入合法的 @${cfg.domain} 别名地址` }, { status: 400 });
+      }
+      if (!userCanAccessAddress(user, address)) {
+        return Response.json({ ok: false, error: "当前账号无权管理该别名范围" }, { status: 403 });
       }
       const note = String(b.note || "").trim().slice(0, 120);
       const now = Date.now();
@@ -2165,6 +2211,9 @@ export default {
     if ((request.method === "PATCH" || request.method === "POST") && path.startsWith("/aliases/")) {
       const aid = Number(path.slice("/aliases/".length));
       if (!Number.isInteger(aid)) return Response.json({ ok: false, error: "invalid alias id" }, { status: 400 });
+      const existing = await env.MAIL_DB.prepare(`SELECT address FROM mail_aliases WHERE id = ?`).bind(aid).first();
+      if (!existing) return Response.json({ ok: false, error: "not found" }, { status: 404 });
+      if (!userCanAccessAddress(user, existing.address)) return Response.json({ ok: false, error: "forbidden" }, { status: 403 });
       const b = await request.json().catch(() => ({}));
       if (b.is_blocked !== undefined) {
         await env.MAIL_DB.prepare(`UPDATE mail_aliases SET is_blocked = ? WHERE id = ?`).bind(b.is_blocked ? 1 : 0, aid).run();
@@ -2178,16 +2227,22 @@ export default {
     if (request.method === "DELETE" && path.startsWith("/aliases/")) {
       const aid = Number(path.slice("/aliases/".length));
       if (!Number.isInteger(aid)) return Response.json({ ok: false, error: "invalid alias id" }, { status: 400 });
+      const existing = await env.MAIL_DB.prepare(`SELECT address FROM mail_aliases WHERE id = ?`).bind(aid).first();
+      if (existing && !userCanAccessAddress(user, existing.address)) {
+        return Response.json({ ok: false, error: "forbidden" }, { status: 403 });
+      }
       await env.MAIL_DB.prepare(`DELETE FROM mail_aliases WHERE id = ?`).bind(aid).run();
       return Response.json({ ok: true, deleted: aid });
     }
 
-    // === Filter Rules ===
+    // === Filter Rules (Admin only) ===
     if (request.method === "GET" && path === "/rules") {
+      if (!isAdmin(user)) return Response.json({ ok: false, error: "admin role required" }, { status: 403 });
       const res = await env.MAIL_DB.prepare(`SELECT * FROM mail_rules ORDER BY id DESC LIMIT 100`).all();
       return Response.json({ ok: true, items: (res.results || []).map((r) => ({ ...r, enabled: Boolean(r.enabled) })) });
     }
     if (request.method === "POST" && path === "/rules") {
+      if (!isAdmin(user)) return Response.json({ ok: false, error: "admin role required" }, { status: 403 });
       const b = await request.json().catch(() => ({}));
       const matchField = ["sender", "recipient", "subject", "any"].includes(b.match_field) ? b.match_field : "sender";
       const matchValue = String(b.match_value || "").trim().slice(0, 200);
@@ -2205,6 +2260,7 @@ export default {
       return Response.json({ ok: true, item: row ? { ...row, enabled: Boolean(row.enabled) } : null });
     }
     if ((request.method === "PATCH" || request.method === "POST") && path.startsWith("/rules/")) {
+      if (!isAdmin(user)) return Response.json({ ok: false, error: "admin role required" }, { status: 403 });
       const rid = Number(path.slice("/rules/".length));
       if (!Number.isInteger(rid)) return Response.json({ ok: false, error: "invalid rule id" }, { status: 400 });
       const b = await request.json().catch(() => ({}));
@@ -2215,6 +2271,7 @@ export default {
       return Response.json({ ok: true, item: row ? { ...row, enabled: Boolean(row.enabled) } : null });
     }
     if (request.method === "DELETE" && path.startsWith("/rules/")) {
+      if (!isAdmin(user)) return Response.json({ ok: false, error: "admin role required" }, { status: 403 });
       const rid = Number(path.slice("/rules/".length));
       if (!Number.isInteger(rid)) return Response.json({ ok: false, error: "invalid rule id" }, { status: 400 });
       await env.MAIL_DB.prepare(`DELETE FROM mail_rules WHERE id = ?`).bind(rid).run();
@@ -2224,8 +2281,12 @@ export default {
     // === Contacts Autocomplete ===
     if (request.method === "GET" && path === "/contacts") {
       const [inR, sentR] = await Promise.all([
-        env.MAIL_DB.prepare(`SELECT sender, MAX(received_at) AS ts, COUNT(*) AS cnt FROM inbound_emails GROUP BY sender ORDER BY ts DESC LIMIT 80`).all(),
-        env.MAIL_DB.prepare(`SELECT recipients, cc, MAX(sent_at) AS ts, COUNT(*) AS cnt FROM sent_emails GROUP BY recipients, cc ORDER BY ts DESC LIMIT 80`).all(),
+        env.MAIL_DB.prepare(
+          `SELECT sender, MAX(received_at) AS ts, COUNT(*) AS cnt FROM inbound_emails ${scopeWhere} GROUP BY sender ORDER BY ts DESC LIMIT 80`
+        )
+          .bind(...scopeSql.binds)
+          .all(),
+        env.MAIL_DB.prepare(`SELECT sender, recipients, cc, MAX(sent_at) AS ts, COUNT(*) AS cnt FROM sent_emails GROUP BY sender, recipients, cc ORDER BY ts DESC LIMIT 120`).all(),
       ]);
       const map = new Map();
       const addContact = (raw, weight = 1) => {
@@ -2238,6 +2299,7 @@ export default {
         }
       };
       for (const r of sentR.results || []) {
+        if (!userCanAccessAddress(user, extractEmailAddress(r.sender))) continue;
         addContact(r.recipients, Number(r.cnt || 1) * 2);
         addContact(r.cc, Number(r.cnt || 1));
       }
@@ -2248,18 +2310,38 @@ export default {
       return Response.json({ ok: true, items });
     }
 
-    // === Settings & Push Notifications ===
+    // === Settings & Push Notifications (Admin only for writes; read returns safe subset) ===
     if (request.method === "GET" && path === "/settings") {
       const map = await loadSettingsMap(env.MAIL_DB);
+      if (!isAdmin(user)) {
+        const defPrefix = user.prefixes?.[0] && user.prefixes[0] !== "*" ? user.prefixes[0] : "dev";
+        return Response.json({
+          ok: true,
+          settings: {
+            default_from_prefix: defPrefix,
+            default_from_name: "",
+            signature: "",
+            undo_send_seconds: Number(map.undo_send_seconds ?? 5),
+            notify_tg_enabled: false,
+            has_tg_token: false,
+            notify_tg_chat_id: "",
+            notify_webhook_enabled: false,
+            has_webhook_url: false,
+            webhook_url_preview: "",
+          },
+        });
+      }
       return Response.json({ ok: true, settings: sanitizeSettingsForClient(map) });
     }
     if (request.method === "POST" && path === "/settings") {
+      if (!isAdmin(user)) return Response.json({ ok: false, error: "admin role required" }, { status: 403 });
       const b = await request.json().catch(() => ({}));
       await saveSettingsMap(env.MAIL_DB, b);
       const map = await loadSettingsMap(env.MAIL_DB);
       return Response.json({ ok: true, settings: sanitizeSettingsForClient(map) });
     }
     if (request.method === "POST" && path === "/settings/test-notify") {
+      if (!isAdmin(user)) return Response.json({ ok: false, error: "admin role required" }, { status: 403 });
       const map = await loadSettingsMap(env.MAIL_DB);
       if (map.notify_tg_enabled !== "1" && map.notify_webhook_enabled !== "1") {
         return Response.json({ ok: false, error: "请先开启并保存 Telegram 或 Webhook 推送配置" }, { status: 400 });
@@ -2267,7 +2349,7 @@ export default {
       const res = await dispatchNotifications(map, {
         id: 0,
         recipient: `test@${cfg.domain}`,
-        sender: "QSafe 邮局通知测试",
+        sender: `${cfg.brandShort} 通知测试`,
         subject: "Push Notification Connectivity Check",
         subject_zh: "实时推送连通性测试成功",
         otp_code: "888666",

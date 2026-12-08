@@ -24,15 +24,29 @@ export function headersToObject(headers) {
   return out;
 }
 
+export function utf8ToBase64(text) {
+  const bytes = new TextEncoder().encode(String(text || ""));
+  let bin = "";
+  const chunk = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunk) {
+    bin += String.fromCharCode(...bytes.subarray(i, i + chunk));
+  }
+  return btoa(bin);
+}
+
 /** RFC 2047 encode a header value when it contains non-ASCII. */
 export function encodeHeaderValue(value) {
   const s = String(value || "");
   // eslint-disable-next-line no-control-regex
   if (!/[^\x00-\x7F]/.test(s)) return s;
-  const bytes = new TextEncoder().encode(s);
-  let bin = "";
-  for (const b of bytes) bin += String.fromCharCode(b);
-  return `=?UTF-8?B?${btoa(bin)}?=`;
+  return `=?UTF-8?B?${utf8ToBase64(s)}?=`;
+}
+
+/** RFC 2047 encode the display name of an address while preserving <email>. */
+export function encodeAddressHeader(raw) {
+  const { name, email } = parseAddress(raw);
+  if (!email) return encodeHeaderValue(raw);
+  return name ? `${encodeHeaderValue(name)} <${email}>` : email;
 }
 
 /** Normalize a provider-specific attachment list into {filename, content, content_type}. */

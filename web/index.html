@@ -15,7 +15,11 @@
   <section id="loginView" class="login-wrap hidden">
     <form id="loginForm" class="login-box">
       <h1>__BRAND_TITLE__</h1>
-      <p>Cloudflare 边缘全功能私人邮局：12MB 分片附件 · 文件夹/回收站 · 别名停用防骚扰 · 过滤规则 · Telegram 推送 · Markdown · 撤回发送。</p>
+      <p>Cloudflare 边缘全功能私人邮局：__MAX_ATT_MB__MB 附件 · 文件夹/回收站 · 别名停用防骚扰 · 过滤规则 · Webhook/Telegram 推送 · AI Agent API。</p>
+      <div id="emailFieldWrap" class="field hidden">
+        <label for="emailInput">邮箱账号</label>
+        <input id="emailInput" class="input" type="text" autocomplete="username" placeholder="alice@__MAIL_DOMAIN__" />
+      </div>
       <div class="field">
         <label for="pwInput">访问密码</label>
         <input id="pwInput" class="input" type="password" autocomplete="current-password" placeholder="输入访问密码" required />
@@ -30,7 +34,8 @@
       <div class="topbar-inner">
         <div class="brand">
           <h1>__BRAND_TITLE__</h1>
-          <span class="brand-tag">v3.0 全功能 · 12MB附件 · 防追踪 · 2秒轮询</span>
+          <span class="brand-tag">__MAX_ATT_MB__MB附件 · 防追踪 · 2秒轮询</span>
+          <span id="userBadge" class="brand-tag hidden"></span>
         </div>
         <div class="topbar-actions">
           <button id="topGenAliasBtn" class="btn btn-blue-soft" type="button" title="一键生成并登记新别名">🎲 生成新邮箱</button>
@@ -50,7 +55,7 @@
       <!-- 左侧写邮件面板 -->
       <section class="card compose-card" id="composeCard" aria-label="写邮件">
         <div class="card-head">
-          <h2>写邮件（Resend 直发）</h2>
+          <h2>写邮件（__MAIL_PROVIDER__ 直发）</h2>
           <div style="display:flex;align-items:center;gap:6px">
             <span id="draftSaveHint" style="font-size:0.74rem;color:var(--text-muted)"></span>
             <button id="saveDraftBtn" class="btn btn-sm" type="button">💾 存草稿</button>

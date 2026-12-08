@@ -1,4 +1,4 @@
-// Auxiliary helpers for qsafe-mail v3.0:
+// Auxiliary helpers for EdgePost:
 // - Attachment chunking & R2-ready storage (up to 12MB per file on D1, unlimited on R2)
 // - SPF/DKIM/DMARC authentication parser & RFC 5322 .eml exporter
 // - Advanced search query parser (from:, to:, has:attachment, is:unread, is:starred, label:, before:, after:)
@@ -108,8 +108,8 @@ export function formatImportantHeaders(parsedHeaders, messageHeaders) {
 }
 
 export function buildEmlFromRow(row, fullAttachments = [], domain = "") {
-  const bMixed = `----=_QSafeMix_${row.id}_${Date.now().toString(36)}`;
-  const bAlt = `----=_QSafeAlt_${row.id}_${Date.now().toString(36)}`;
+  const bMixed = `----=_EdgePostMix_${row.id}_${Date.now().toString(36)}`;
+  const bAlt = `----=_EdgePostAlt_${row.id}_${Date.now().toString(36)}`;
   const dateStr = new Date(Number(row.received_at || Date.now())).toUTCString();
   const safeSubj = String(row.subject || "(No Subject)").replace(/\r?\n/g, " ");
   const headers = [
@@ -572,7 +572,7 @@ export async function dispatchNotifications(settings, mail) {
     try {
       const r = await fetch(settings.notify_webhook_url.trim(), {
         method: "POST",
-        headers: { "Content-Type": "application/json", "User-Agent": "qsafe-mail/3.0" },
+        headers: { "Content-Type": "application/json", "User-Agent": "edgepost/1.0" },
         body: JSON.stringify({
           event: "mail.received",
           text: textMsg,

@@ -1,5 +1,5 @@
 /** Build a standards-compliant raw MIME message (used by Amazon SES SendRawEmail). */
-import { encodeHeaderValue } from "./common.js";
+import { encodeHeaderValue, encodeAddressHeader, utf8ToBase64 } from "./common.js";
 
 const CRLF = "\r\n";
 
@@ -8,13 +8,6 @@ function wrap76(b64) {
   const out = [];
   for (let i = 0; i < s.length; i += 76) out.push(s.slice(i, i + 76));
   return out.join(CRLF);
-}
-
-function b64Utf8(text) {
-  const bytes = new TextEncoder().encode(String(text || ""));
-  let bin = "";
-  for (const b of bytes) bin += String.fromCharCode(b);
-  return btoa(bin);
 }
 
 function encodeParamFilename(name) {
@@ -31,15 +24,15 @@ export function buildRawMime(msg) {
   const date = new Date(msg.date || Date.now()).toUTCString();
 
   const lines = [];
-  lines.push(`From: ${msg.from}`);
-  lines.push(`To: ${msg.to.join(", ")}`);
-  if (msg.cc?.length) lines.push(`Cc: ${msg.cc.join(", ")}`);
+  lines.push(`From: ${encodeAddressHeader(msg.from)}`);
+  lines.push(`To: ${msg.to.map(encodeAddressHeader).join(", ")}`);
+  if (msg.cc?.length) lines.push(`Cc: ${msg.cc.map(encodeAddressHeader).join(", ")}`);
   lines.push(`Subject: ${encodeHeaderValue(msg.subject)}`);
   lines.push(`Date: ${date}`);
   if (msg.messageId) lines.push(`Message-ID: ${msg.messageId}`);
   if (headers["In-Reply-To"]) lines.push(`In-Reply-To: ${headers["In-Reply-To"]}`);
   if (headers["References"]) lines.push(`References: ${headers["References"]}`);
-  if (msg.replyTo) lines.push(`Reply-To: ${msg.replyTo}`);
+  if (msg.replyTo) lines.push(`Reply-To: ${encodeAddressHeader(msg.replyTo)}`);
   for (const [k, v] of Object.entries(headers)) {
     if (["In-Reply-To", "References", "Reply-To"].includes(k)) continue;
     lines.push(`${k}: ${encodeHeaderValue(v)}`);
@@ -54,20 +47,21 @@ export function buildRawMime(msg) {
   lines.push("Content-Type: text/plain; charset=UTF-8");
   lines.push("Content-Transfer-Encoding: base64");
   lines.push("");
-  lines.push(wrap76(b64Utf8(msg.text || "")));
+  lines.push(wrap76(utf8ToBase64(msg.text || "")));
   lines.push("");
   lines.push(`--${boundaryAlt}`);
   lines.push("Content-Type: text/html; charset=UTF-8");
   lines.push("Content-Transfer-Encoding: base64");
   lines.push("");
-  lines.push(wrap76(b64Utf8(msg.html || msg.text || "")));
+  lines.push(wrap76(utf8ToBase64(msg.html || msg.text || "")));
   lines.push("");
   lines.push(`--${boundaryAlt}--`);
 
   for (const a of msg.attachments || []) {
+    const safeName = encodeHeaderValue(String(a.filename || "attachment.bin").replace(/"/g, ""));
     lines.push("");
     lines.push(`--${boundaryMixed}`);
-    lines.push(`Content-Type: ${a.content_type || "application/octet-stream"}; name="${a.filename.replace(/"/g, "")}"`);
+    lines.push(`Content-Type: ${a.content_type || "application/octet-stream"}; name="${safeName}"`);
     lines.push(`Content-Disposition: attachment; ${encodeParamFilename(a.filename)}`);
     lines.push("Content-Transfer-Encoding: base64");
     lines.push("");

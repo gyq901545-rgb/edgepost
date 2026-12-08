@@ -1,6 +1,6 @@
 /** Amazon SES — SigV4-signed SendRawEmail (v1 action, supports attachments). */
 import { buildRawMime } from "./mimebuild.js";
-import { normalizeAttachments, headersToObject } from "./common.js";
+import { normalizeAttachments, headersToObject, utf8ToBase64, parseAddress } from "./common.js";
 
 export const name = "ses";
 export const requiredEnv = ["AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_REGION"];
@@ -35,11 +35,18 @@ export async function send(env, msg) {
     headers: headersToObject(msg.headers),
     attachments: normalizeAttachments(msg.attachments),
   });
-  const rawB64 = btoa(raw);
+  const rawB64 = utf8ToBase64(raw);
+  const allDest = [...(msg.to || []), ...(msg.cc || []), ...(msg.bcc || [])]
+    .map((x) => parseAddress(x).email)
+    .filter(Boolean);
+  const destParams = msg.bcc?.length
+    ? allDest.map((addr, idx) => `&Destinations.member.${idx + 1}=${encodeURIComponent(addr)}`).join("")
+    : "";
   const body =
     "Action=SendRawEmail&Version=2010-12-01" +
     `&RawMessage.Data=${encodeURIComponent(rawB64)}` +
-    (msg.from ? `&Source=${encodeURIComponent((msg.from.match(/<([^>]+)>/)?.[1] || msg.from))}` : "");
+    (msg.from ? `&Source=${encodeURIComponent(parseAddress(msg.from).email || msg.from)}` : "") +
+    destParams;
 
   const now = new Date();
   const amzDate = now.toISOString().replace(/[:-]|\.\d{3}/g, "");

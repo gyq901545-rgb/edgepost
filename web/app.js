@@ -28,7 +28,7 @@
     let activeLabelFilter = "";
     let unreadOnly = false;
     let hasAttOnly = false;
-    let groupedView = (() => { try { return localStorage.getItem("qsafe_grouped") === "1"; } catch { return false; } })();
+    let groupedView = (() => { try { return localStorage.getItem("edgepost_grouped") === "1"; } catch { return false; } })();
     let selectedIds = new Set();
     let focusedIdx = -1;
     let lastKnownMaxId = 0;
@@ -45,10 +45,10 @@
       undo_send_seconds: 5,
     };
 
-    let autoTranslate = (() => { try { return localStorage.getItem("qsafe_auto_translate") !== "0"; } catch { return true; } })();
-    let autoRefresh = (() => { try { return localStorage.getItem("qsafe_auto_refresh") !== "0"; } catch { return true; } })();
-    let desktopNotif = (() => { try { return localStorage.getItem("qsafe_desktop_notif") === "1"; } catch { return false; } })();
-    let darkTheme = (() => { try { return localStorage.getItem("qsafe_theme") === "dark"; } catch { return false; } })();
+    let autoTranslate = (() => { try { return localStorage.getItem("edgepost_auto_translate") !== "0"; } catch { return true; } })();
+    let autoRefresh = (() => { try { return localStorage.getItem("edgepost_auto_refresh") !== "0"; } catch { return true; } })();
+    let desktopNotif = (() => { try { return localStorage.getItem("edgepost_desktop_notif") === "1"; } catch { return false; } })();
+    let darkTheme = (() => { try { return localStorage.getItem("edgepost_theme") === "dark"; } catch { return false; } })();
     const $ = (id) => document.getElementById(id);
 
     function applyTheme() {
@@ -253,7 +253,7 @@
       try {
         const subj = (autoTranslate && mail.subject_zh) ? mail.subject_zh : (mail.subject || "新邮件");
         const body = (mail.otp_code ? ("验证码: " + mail.otp_code + " · ") : "") + "发件: " + (mail.sender || "");
-        const n = new Notification("📩 " + subj.slice(0, 60), { body, tag: "qsafe-" + mail.id });
+        const n = new Notification("📩 " + subj.slice(0, 60), { body, tag: "edgepost-" + mail.id });
         n.onclick = () => { window.focus(); openDetail(mail.id); n.close(); };
       } catch {}
     }
@@ -1395,7 +1395,7 @@
 
     $("themeBtn").onclick = () => {
       darkTheme = !darkTheme;
-      try { localStorage.setItem("qsafe_theme", darkTheme ? "dark" : "light"); } catch {}
+      try { localStorage.setItem("edgepost_theme", darkTheme ? "dark" : "light"); } catch {}
       applyTheme();
     };
     $("shortcutBtn").onclick = () => $("shortcutModal").classList.remove("hidden");
@@ -1483,7 +1483,7 @@
       } else {
         desktopNotif = false;
       }
-      try { localStorage.setItem("qsafe_desktop_notif", desktopNotif ? "1" : "0"); } catch {}
+      try { localStorage.setItem("edgepost_desktop_notif", desktopNotif ? "1" : "0"); } catch {}
       syncTopToggles();
       showToast(desktopNotif ? "🔔 已开启新邮件桌面弹窗提醒" : "已关闭桌面通知");
     };
@@ -1568,7 +1568,7 @@
     $("hasAttOnlyBtn").onclick = () => { hasAttOnly = !hasAttOnly; syncTopToggles(); inboxItemsCache = []; lastInboxSig = ""; loadInbox(); };
     $("groupedToggleBtn").onclick = () => {
       groupedView = !groupedView;
-      try { localStorage.setItem("qsafe_grouped", groupedView ? "1" : "0"); } catch {}
+      try { localStorage.setItem("edgepost_grouped", groupedView ? "1" : "0"); } catch {}
       syncTopToggles();
       inboxItemsCache = [];
       lastInboxSig = "";
@@ -1625,7 +1625,7 @@
 
     $("autoTransBtn").onclick = () => {
       autoTranslate = !autoTranslate;
-      try { localStorage.setItem("qsafe_auto_translate", autoTranslate ? "1" : "0"); } catch {}
+      try { localStorage.setItem("edgepost_auto_translate", autoTranslate ? "1" : "0"); } catch {}
       syncTopToggles();
       showToast(autoTranslate ? "已开启自动翻译为中文" : "已关闭自动翻译");
       if (isFolderTab(activeTab) && inboxItemsCache.length) {
@@ -1635,7 +1635,7 @@
     };
     $("autoRefreshBtn").onclick = () => {
       autoRefresh = !autoRefresh;
-      try { localStorage.setItem("qsafe_auto_refresh", autoRefresh ? "1" : "0"); } catch {}
+      try { localStorage.setItem("edgepost_auto_refresh", autoRefresh ? "1" : "0"); } catch {}
       syncTopToggles();
       if (autoRefresh) { startAutoPoll(); loadInbox({ silent: true }); showToast("已开启 2 秒极速自动刷新"); }
       else { stopAutoPoll(); showToast("已关闭自动刷新"); }
@@ -1890,18 +1890,52 @@
       }
     });
 
+    let isMultiUser = false;
+    let currentUser = null;
+
+    function applyUserSessionUi(multiUser, user) {
+      isMultiUser = Boolean(multiUser);
+      currentUser = user || null;
+      const emailWrap = $("emailFieldWrap");
+      const emailInput = $("emailInput");
+      if (emailWrap && emailInput) {
+        emailWrap.classList.toggle("hidden", !isMultiUser);
+        emailInput.required = isMultiUser;
+      }
+      const badge = $("userBadge");
+      if (badge) {
+        if (isMultiUser && currentUser && currentUser.email) {
+          badge.textContent = (currentUser.role === "admin" ? "👑 " : "👤 ") + currentUser.email;
+          badge.classList.remove("hidden");
+        } else {
+          badge.classList.add("hidden");
+        }
+      }
+      const adminOnly = !currentUser || currentUser.role === "admin";
+      document.querySelectorAll('#mgmtTabs [data-mtab="rules"], #mgmtTabs [data-mtab="settings"]').forEach((btn) => {
+        btn.classList.toggle("hidden", !adminOnly);
+      });
+      if (!adminOnly && currentUser && Array.isArray(currentUser.prefixes) && currentUser.prefixes[0] && currentUser.prefixes[0] !== "*") {
+        const fp = $("fromPrefix");
+        if (fp && (!fp.value || fp.value === "dev")) fp.value = currentUser.prefixes[0];
+      }
+    }
+
     $("loginForm").addEventListener("submit", async (e) => {
       e.preventDefault();
       $("loginErr").classList.add("hidden");
       try {
+        const payload = { password: $("pwInput").value };
+        if (isMultiUser && $("emailInput")) payload.email = $("emailInput").value.trim();
         const res = await fetch("/ui/login", {
           method: "POST", credentials: "same-origin",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ password: $("pwInput").value }),
+          body: JSON.stringify(payload),
         });
         const data = await res.json().catch(() => ({}));
         if (!res.ok) throw new Error(data.error || "密码错误");
         $("pwInput").value = "";
+        applyUserSessionUi(isMultiUser, data.user || currentUser);
         $("loginView").classList.add("hidden");
         $("appView").classList.remove("hidden");
         loadContactsAndSettings();
@@ -1916,6 +1950,8 @@
     $("logoutBtn").onclick = async () => {
       stopAutoPoll();
       await fetch("/ui/logout", { method: "POST", credentials: "same-origin" });
+      currentUser = null;
+      applyUserSessionUi(isMultiUser, null);
       $("appView").classList.add("hidden");
       $("loginView").classList.remove("hidden");
     };
@@ -1925,6 +1961,7 @@
       try {
         const res = await fetch("/ui/me", { credentials: "same-origin" });
         const d = await res.json();
+        applyUserSessionUi(d.multi_user, d.user);
         if (d.authenticated) {
           $("appView").classList.remove("hidden");
           loadContactsAndSettings();

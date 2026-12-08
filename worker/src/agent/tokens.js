@@ -131,9 +131,35 @@ export async function verifyToken(db, request, { rateLimitPerMin = 60 } = {}) {
 }
 
 export function canReadPrefix(identity, recipient) {
-  const addr = String(recipient || "").toLowerCase();
+  const addr = String(recipient || "").trim().toLowerCase();
+  if (!addr) return false;
   const local = addr.includes("@") ? addr.split("@")[0] : addr;
-  return (identity.prefixes || ["*"]).some((p) => p === "*" || local === p || local.startsWith(`${p}-`) || local.startsWith(`${p}+`));
+  return (identity.prefixes || ["*"]).some((raw) => {
+    const p = String(raw || "").trim().toLowerCase();
+    if (!p) return false;
+    if (p === "*") return true;
+    if (p.includes("@")) return addr === p;
+    return local === p || local.startsWith(`${p}-`) || local.startsWith(`${p}+`);
+  });
+}
+
+export function buildPrefixSqlClause(prefixes, col = "recipient") {
+  const list = (Array.isArray(prefixes) ? prefixes : [])
+    .map((p) => String(p || "").trim().toLowerCase())
+    .filter(Boolean);
+  if (!list.length || list.includes("*")) return { sql: "", binds: [] };
+  const parts = [];
+  const binds = [];
+  for (const p of list) {
+    if (p.includes("@")) {
+      parts.push(`lower(${col}) = ?`);
+      binds.push(p);
+    } else {
+      parts.push(`(lower(${col}) LIKE ? OR lower(${col}) LIKE ? OR lower(${col}) LIKE ?)`);
+      binds.push(`${p}@%`, `${p}-%`, `${p}+%`);
+    }
+  }
+  return { sql: `(${parts.join(" OR ")})`, binds };
 }
 
 export function hasPerm(identity, perm) {

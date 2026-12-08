@@ -2,6 +2,8 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import * as resend from "../worker/src/providers/resend.js";
 import * as brevo from "../worker/src/providers/brevo.js";
+import * as mailgun from "../worker/src/providers/mailgun.js";
+import * as ses from "../worker/src/providers/ses.js";
 import * as smtp2go from "../worker/src/providers/smtp2go.js";
 import { sendEmail } from "../worker/src/providers/index.js";
 import { buildRawMime } from "../worker/src/providers/mimebuild.js";
@@ -95,11 +97,51 @@ test("sendEmail reports missing credentials clearly", async () => {
 test("buildRawMime produces multipart with attachment and encoded subject", () => {
   const raw = buildRawMime({
     ...baseMsg,
+    from: "测试发件人 <hello@mail.example.org>",
     subject: "月度账单",
     attachments: [{ filename: "账单.pdf", content: Buffer.from("x").toString("base64"), content_type: "application/pdf" }],
   });
   assert.match(raw, /Content-Type: multipart\/mixed/);
   assert.match(raw, /Content-Disposition: attachment/);
-  assert.match(raw, /=\?UTF-8\?B\?/);
+  assert.match(raw, /From: =\?UTF-8\?B\?.+\?= <hello@mail\.example\.org>/);
+  assert.ok(!/[^\x00-\x7F]/.test(raw), "raw MIME should be pure 7-bit ASCII safe");
   assert.match(raw, /\r\n/);
+});
+
+test("ses adapter handles UTF-8 display name, Chinese filename, and BCC without btoa crash", async () => {
+  const m = mockFetch(() =>
+    new Response("<SendRawEmailResponse><SendRawEmailResult><MessageId>ses-msg-99</MessageId></SendRawEmailResult></SendRawEmailResponse>", {
+      status: 200,
+    })
+  );
+  const out = await ses.send(
+    { AWS_ACCESS_KEY_ID: "AKIA_TEST", AWS_SECRET_ACCESS_KEY: "SECRET_TEST", AWS_REGION: "us-east-1" },
+    {
+      ...baseMsg,
+      from: "中文发件人 <hello@mail.example.org>",
+      bcc: ["audit@dest.test"],
+      subject: "中文主题测试",
+      text: "正文内容包含中文",
+      attachments: [{ filename: "财务报表.pdf", content: Buffer.from("pdf").toString("base64"), content_type: "application/pdf" }],
+    }
+  );
+  m.restore();
+  assert.equal(out.ok, true);
+  assert.equal(out.id, "ses-msg-99");
+  assert.equal(m.calls[0].url, "https://email.us-east-1.amazonaws.com/");
+  assert.match(m.calls[0].init.headers.Authorization, /^AWS4-HMAC-SHA256 /);
+  assert.match(m.calls[0].init.body, /Destinations\.member\.2=audit%40dest\.test/);
+});
+
+test("mailgun adapter sends Basic Auth multipart request to EU host when MAILGUN_REGION=eu", async () => {
+  const m = mockFetch(() => jsonResponse({ id: "<mg-1@mail.example.org>" }));
+  const out = await mailgun.send(
+    { MAILGUN_API_KEY: "key-test", MAILGUN_DOMAIN: "mail.example.org", MAILGUN_REGION: "eu" },
+    baseMsg
+  );
+  m.restore();
+  assert.equal(out.ok, true);
+  assert.equal(out.id, "<mg-1@mail.example.org>");
+  assert.equal(m.calls[0].url, "https://api.eu.mailgun.net/v3/mail.example.org/messages");
+  assert.ok(m.calls[0].init.headers.Authorization.startsWith("Basic "));
 });

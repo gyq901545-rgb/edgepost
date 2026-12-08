@@ -82,8 +82,24 @@ async function main() {
     process.exit(1);
   }
   const secrets = {};
+  const extraVars = [];
   for (const key of providerKeys) secrets[key] = await ask(`${key}`, { secret: true });
+  if (provider === "mailgun") {
+    const mgDomain = await ask("MAILGUN_DOMAIN (sending domain verified in Mailgun)", { def: domain });
+    const mgRegion = (await ask("MAILGUN_REGION (us or eu)", { def: "us" })).toLowerCase();
+    extraVars.push(`MAILGUN_DOMAIN = "${mgDomain}"`);
+    if (mgRegion === "eu") extraVars.push(`MAILGUN_REGION = "eu"`);
+  }
+  if (provider === "ses") {
+    const awsRegion = await ask("AWS_REGION (SES region)", { def: "us-east-1" });
+    extraVars.push(`AWS_REGION = "${awsRegion}"`);
+  }
   const password = await ask("Webmail login password", { def: `ep-${crypto.randomBytes(9).toString("base64url")}` });
+  const sessionSecret = crypto.randomBytes(24).toString("base64url");
+  const apiToken = crypto.randomBytes(24).toString("base64url");
+  secrets.WEB_PASSWORD = password;
+  secrets.SESSION_SECRET = sessionSecret;
+  secrets.MAIL_API_TOKEN = apiToken;
   const dbName = await ask("D1 database name", { def: "edgepost" });
   const wantR2 = (await ask("Create an R2 bucket for 25MB attachments? (y/N)", { def: "n" })).toLowerCase().startsWith("y");
 
@@ -113,7 +129,8 @@ async function main() {
     console.log(c.green(`✓ R2 ${bucket}`));
   }
 
-  // 5. write wrangler.toml
+  // 5. write wrangler.toml (non-sensitive vars only — all secrets go through `wrangler secret put`)
+  const extraBlock = extraVars.length ? "\n" + extraVars.join("\n") : "";
   const toml = `name = "${path.basename(root)}"
 main = "worker/src/index.js"
 compatibility_date = "2026-12-01"
@@ -129,15 +146,19 @@ BRAND_TITLE = "${brand}"
 BRAND_SHORT = "${short}"
 DEFAULT_FROM = "${fromAddr}"
 MAIL_PROVIDER = "${provider}"
-WEB_PASSWORD = "${password}"
-SESSION_SECRET = "${crypto.randomBytes(24).toString("base64url")}"
-MAIL_API_TOKEN = "${crypto.randomBytes(24).toString("base64url")}"
-ENABLE_TRANSLATE = "1"
+ENABLE_TRANSLATE = "1"${extraBlock}
 `;
   fs.writeFileSync(path.join(root, "wrangler.toml"), toml);
-  console.log(c.green("✓ wrangler.toml written"));
+  console.log(c.green("✓ wrangler.toml written (no plaintext secrets)"));
 
-  // 6. secrets
+  // 6. build + deploy first (or push secrets directly)
+  const deploy = (await ask("Build and deploy now? (Y/n)", { def: "y" })).toLowerCase();
+  if (!deploy.startsWith("n")) {
+    run("node", ["scripts/build.mjs"]);
+    run("npx", ["wrangler", "deploy"], { allowFail: true });
+  }
+
+  // 7. push all secrets via wrangler secret put
   for (const [key, value] of Object.entries(secrets)) {
     if (!value) continue;
     try {
@@ -148,14 +169,11 @@ ENABLE_TRANSLATE = "1"
     }
   }
 
-  // 7. build + deploy
-  const deploy = (await ask("Build and deploy now? (Y/n)", { def: "y" })).toLowerCase();
-  if (!deploy.startsWith("n")) {
-    run("node", ["scripts/build.mjs"]);
-    run("npx", ["wrangler", "deploy"], { allowFail: true });
-  }
-
   rl.close();
+
+  console.log(`\n${c.bold("Generated credentials (save these now — stored only as Cloudflare Secrets)")}`);
+  console.log(`  Webmail password : ${c.cyan(password)}`);
+  console.log(`  Admin API token  : ${c.cyan(apiToken)}`);
 
   console.log(`\n${c.bold("Next steps")}`);
   console.log(`
