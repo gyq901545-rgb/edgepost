@@ -8,7 +8,7 @@ No server, no port 25, no IMAP. One Worker, one D1 database, MIT licensed.
 
 [![Deploy to Cloudflare](https://img.shields.io/badge/deploy-Cloudflare%20Workers-f38020?style=flat-square)](https://workers.cloudflare.com/)
 [![License](https://img.shields.io/badge/license-MIT-blue?style=flat-square)](./LICENSE)
-[![Tests](https://img.shields.io/badge/tests-47%20passing-brightgreen?style=flat-square)](#-development)
+[![Tests](https://img.shields.io/badge/tests-51%20passing-brightgreen?style=flat-square)](#-development)
 
 </div>
 
@@ -86,26 +86,31 @@ prompt-injection sanitizing, and a bundled MCP server.
 
 ---
 
-## 🚀 Quick start (≈ 5 minutes)
+## 🚀 Quick start (≈ 2 minutes, zero dashboard clicking)
 
 ```bash
 git clone https://github.com/gyq901545-rgb/edgepost.git && cd edgepost
-npm install          # only wrangler is needed
-npm run init         # interactive: creates D1 (+R2), writes wrangler.toml, pushes secrets
+npm install
+npm run init         # interactive: D1 (+R2), wrangler.toml, secrets, deploy + optional Cloudflare API auto-setup
 ```
 
-`init` asks for your domain, brand, provider key and a webmail password, then
-optionally deploys.
+**Zero-click / AI agent mode (`--yes`)**: pass a temporary `CLOUDFLARE_API_TOKEN` (with `Zone → DNS:Edit`, `Zone → Email Routing Rules:Edit`, `Account → Workers Scripts:Edit` + `D1:Edit`) and EdgePost automatically creates D1, deploys the Worker, adds Cloudflare MX/SPF, binds Catch-all → Worker, creates/verifies the Resend domain with DKIM/SPF/DMARC DNS records, and attaches an optional Custom Domain:
 
-**Then finish Email Routing in the dashboard:**
+```bash
+MAIL_DOMAIN=example.com \
+RESEND_API_KEY=re_... \
+CLOUDFLARE_API_TOKEN=... \
+npm run init -- --yes --custom-domain mail.example.com
+```
 
-1. Cloudflare → **Email → Email Routing → your domain**
-2. Enable Email Routing (MX → `route1/2/3.mx.cloudflare.net`)
-3. Set the **catch-all** action to **Send to a Worker → `edgepost`**
-4. Open your Worker URL and log in with the password `init` printed.
+You can also preview or run DNS + Email Routing provisioning standalone at any time:
 
-> Sending needs a verified sender domain at your provider (Resend: add SPF/DKIM
-> DNS records). Receiving works immediately after step 3.
+```bash
+npm run provision -- --domain example.com --worker edgepost --custom-domain mail.example.com --dry-run
+```
+
+> Without `CLOUDFLARE_API_TOKEN`, `init` falls back to printing the manual Cloudflare Email Routing steps.
+> Safety guard: `provision` refuses to overwrite an active Catch-all pointing to another live Worker unless `--force-catch-all` is passed. See [AGENTS.md](./AGENTS.md) for AI-agent deployment instructions.
 
 ---
 
@@ -205,16 +210,18 @@ worker/src/
   agent/              # scoped tokens (with expiry), HTMLRewriter sanitizer, routes, webhook
   generated/web.js    # build output (inlined UI) — do not edit
 scripts/build.mjs     # inlines web/ into the Worker
-scripts/init.mjs      # one-command setup wizard
+scripts/init.mjs      # interactive + --yes non-interactive setup wizard
+scripts/provision.mjs # zero-click Cloudflare Email Routing / DNS / Resend / Custom Domain API
 mcp/server.mjs        # MCP stdio server
-tests/                # 47 tests: MIME/GBK/CID fixtures, sanitizer, Cron purge, providers, SQLite Agent/Multi-user/R2 integration
+tests/                # 51 tests: MIME/GBK/CID, sanitizer, Cron purge, provisioner, providers, SQLite Agent/Multi-user/R2
 ```
 
 ```bash
 npm run build         # inline web/ → worker/src/generated/web.js
 npm run dev           # wrangler dev (local D1)
 npm run typecheck     # tsc --noEmit (JSDoc static type check)
-npm test              # build + node --test (47 tests)
+npm test              # build + node --test (51 tests)
+npm run provision     # standalone Cloudflare DNS + Email Routing + Resend provisioner (--dry-run supported)
 npm run deploy        # build + wrangler deploy
 ```
 
@@ -241,7 +248,7 @@ MIT © contributors. Not affiliated with Cloudflare, Resend or any provider.
 
 | Area | Evidence |
 | :--- | :--- |
-| Unit & SQLite integration tests | `npm test` → **47/47 pass** (MIME/GBK/CID/RFC2231 fixtures, `HTMLRewriter`/state-machine sanitizer, Cron retention + R2 cascade, config, 5 providers incl. SES UTF-8, Agent API prefix/expiry/rate-limit/revoke, multi-user isolation, R2 + D1 chunked attachment roundtrip) |
+| Unit & SQLite integration tests | `npm test` → **51/51 pass** (MIME/GBK/CID/RFC2231 fixtures, `HTMLRewriter`/state-machine sanitizer, Cron retention + R2 cascade, Cloudflare+Resend provisioner + live-conflict guard, config, 5 providers incl. SES UTF-8, Agent API prefix/expiry/rate-limit/revoke, multi-user isolation, R2 + D1 chunked attachment roundtrip) |
 | Static type check | `npm run typecheck` (`tsc --noEmit` + `checkJs`) → **0 errors** across all Worker modules |
 | Clean-room reproduction | Ran on a fresh 4 vCPU / 8 GiB box (`git clone` → `node scripts/build.mjs` → `node --test`) → **31/31 pass, 0 npm deps** |
 | Local Worker run | `wrangler dev` real D1: login, inbox schema bootstrap, alias ledger, advanced search, agent token CRUD all 200 |
