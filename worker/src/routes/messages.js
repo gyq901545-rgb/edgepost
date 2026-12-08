@@ -14,6 +14,7 @@ import { isUnrestricted, userCanAccessAddress } from "../auth.js";
 import { bumpMailboxVersion, getMailboxVersion } from "../db/schema.js";
 import { extractEmailAddress, normalizeThreadSubject, parseLinksJson } from "../mail/mime.js";
 import { needsTranslation, translateAndPersistRow, translateLineList } from "../mail/translate.js";
+import { assistWithEmail } from "../mail/ai_assist.js";
 import { enrichRow, fetchEmailAttachmentsPayload, fetchThreadMessages, parseJsonObj } from "../mail/queries.js";
 import {
   buildEmlFromRow,
@@ -440,6 +441,22 @@ export async function handleMessageRoutes(ctx) {
     const deleted = Number(res.meta?.changes || 0);
     if (deleted > 0) await bumpMailboxVersion(env.MAIL_DB);
     return Response.json({ ok: true, deleted, hard: false });
+  }
+
+  if (request.method === "POST" && path.startsWith("/ai/assist/")) {
+    const id = parsePositiveInt(path.slice("/ai/assist/".length));
+    if (id === null) return Response.json({ ok: false, error: "invalid id" }, { status: 400 });
+    const row = await env.MAIL_DB.prepare(`SELECT * FROM inbound_emails WHERE id = ?`).bind(id).first();
+    if (!row) return Response.json({ ok: false, error: "not found" }, { status: 404 });
+    if (!userCanAccessAddress(user, row.recipient)) return Response.json({ ok: false, error: "forbidden" }, { status: 403 });
+    const body = await readJsonBody(request);
+    const mode = body.mode === "draft_reply" ? "draft_reply" : "summarize";
+    const result = await assistWithEmail(env, row, {
+      mode,
+      tone: boundedString(body.tone, 24),
+      instruction: boundedString(body.instruction, 300),
+    });
+    return Response.json(result);
   }
 
   if (request.method === "POST" && path.startsWith("/translate/")) {

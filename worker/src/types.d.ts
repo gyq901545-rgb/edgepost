@@ -46,11 +46,18 @@ export interface ForwardableEmailMessage {
   setReject?(reason: string): void;
 }
 
+export interface CloudflareSendEmailBinding {
+  send(message: Record<string, any>): Promise<{ messageId?: string } | void>;
+}
+
 export interface EdgePostEnv {
   MAIL_DB: D1Database;
   ATTACH_BUCKET?: R2Bucket;
   AI?: WorkersAI;
+  SEND_EMAIL?: CloudflareSendEmailBinding;
   MAIL_DOMAIN?: string;
+  MAIL_DOMAINS?: string;
+  AI_LLM_MODEL?: string;
   BRAND_TITLE?: string;
   BRAND_SHORT?: string;
   BRAND_TAGLINE?: string;
@@ -107,6 +114,7 @@ export interface EdgePostConfig {
   invalid: boolean;
   error?: string;
   domain: string;
+  domains: string[];
   brandTitle: string;
   brandShort: string;
   brandTagline: string;
@@ -200,6 +208,7 @@ export interface MaintenanceSummary {
   purged_spam: number;
   cleaned_usage_rows: number;
   cleaned_orphan_chunks: number;
+  cleaned_idempotency_rows?: number;
   expired_tokens: number;
 }
 

@@ -44,13 +44,20 @@ export function loadConfig(env = {}) {
     spamDays: parseRetentionDays(env.SPAM_RETENTION_DAYS, 30),
     usageWindowMinutes: 60,
   };
-  const domain = String(env.MAIL_DOMAIN || "").trim().toLowerCase();
-  if (!domain || !/^[a-z0-9.-]+\.[a-z]{2,}$/.test(domain)) {
+  const rawDomainList = [
+    ...csv(env.MAIL_DOMAIN),
+    ...csv(env.MAIL_DOMAINS),
+  ];
+  const domainRe = /^[a-z0-9.-]+\.[a-z]{2,}$/;
+  const domains = [...new Set(rawDomainList.filter((d) => domainRe.test(d)))];
+  const domain = domains[0] || "";
+  if (!domain) {
     // Fail loudly in /health and routes rather than silently using someone else's domain.
     return {
       invalid: true,
       error: "MAIL_DOMAIN is missing or invalid (set it to the domain you routed to this Worker, e.g. mail.example.com)",
       domain: "",
+      domains: [],
       brandTitle: "EdgePost",
       brandShort: "EdgePost",
       brandTagline: "",
@@ -82,6 +89,7 @@ export function loadConfig(env = {}) {
   return {
     invalid: false,
     domain,
+    domains,
     brandTitle,
     brandShort,
     brandTagline,
@@ -164,13 +172,18 @@ function baseFeatures(env) {
     "agent-api-scoped-tokens",
     "agent-webhook-events",
     "cron-retention-cleanup",
-    "mcp-server",
+    "mcp-server-remote-http",
+    "openapi-spec",
+    "idempotent-send",
+    "multi-domain",
+    ...(Boolean(env.AI) ? ["ai-summarize-and-draft"] : []),
   ];
 }
 
 /** Provider credentials required by each outbound adapter (for /health + init wizard). */
 export const PROVIDER_ENV_MAP = {
   resend: ["RESEND_API_KEY"],
+  cloudflare: ["SEND_EMAIL"],
   brevo: ["BREVO_API_KEY"],
   mailgun: ["MAILGUN_API_KEY", "MAILGUN_DOMAIN"],
   ses: ["AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_REGION"],

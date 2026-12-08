@@ -8,7 +8,7 @@ No server, no port 25, no IMAP. One Worker, one D1 database, MIT licensed.
 
 [![Deploy to Cloudflare](https://img.shields.io/badge/deploy-Cloudflare%20Workers-f38020?style=flat-square)](https://workers.cloudflare.com/)
 [![License](https://img.shields.io/badge/license-MIT-blue?style=flat-square)](./LICENSE)
-[![Tests](https://img.shields.io/badge/tests-61%20passing-brightgreen?style=flat-square)](#-development)
+[![Tests](https://img.shields.io/badge/tests-67%20passing-brightgreen?style=flat-square)](#-development)
 
 </div>
 
@@ -35,7 +35,7 @@ prompt-injection sanitizing, and a bundled MCP server.
 
 **Mailbox (human side)**
 
-- Catch-all domain: unlimited aliases (`aws-7k3m9@yourdomain.com`), one click to create
+- Catch-all **single or multi-domain** (`MAIL_DOMAINS`): unlimited aliases (`aws-7k3m9@yourdomain.com`), one click to create and switch domains
 - Webmail with folders, star/archive/spam/trash, drafts, signatures, Markdown compose
 - 5-second undo send, scheduled send, forward with original attachments
 - Filter rules (wildcard sender / alias / subject → label, archive, spam, drop forward)
@@ -43,22 +43,24 @@ prompt-injection sanitizing, and a bundled MCP server.
 - Attachments up to 12 MB (D1 chunked) or **25 MB** with R2, inline `cid:` images
 - Privacy: remote tracking pixels blocked by default, sandboxed HTML viewer
 - SPF/DKIM/DMARC verification, raw headers, standard `.eml` export
-- Auto-translate to Chinese (Workers AI, multilingual + per-mail cache)
-- PWA, dark mode, Gmail-style keyboard shortcuts, **1-second incremental refresh** (`mailbox_state` + `ETag` / `304 Not Modified`, cuts idle D1 row reads by 95%+)
+- Workers AI assistant: multilingual auto-translate to Chinese + **one-click AI summary & human-confirmed reply draft** (pre-sanitized against prompt injection)
+- PWA, dark mode, Gmail-style keyboard shortcuts, **1-second incremental refresh** (`mailbox_state` + `ETag` / `304 Not Modified` + `BroadcastChannel` cross-tab poll coalescing)
+- Outbound via **Cloudflare native `send_email`** or Resend / Brevo / Mailgun / SES / SMTP2GO with automatic fallback
 - Instant push notifications: Telegram Bot + **auto-adapted Webhook** (Feishu/Lark, DingTalk, WeCom, Discord, Bark, ntfy, Slack, or generic JSON)
 - Optional auto-forward copy to Gmail / Proton (with loop protection)
 
 **Agent side (the differentiator)**
 
 - **Scoped tokens**: `ep_<keyId>_<secret>`, stored hashed, prefix-scoped, optional `expires_in_days` auto-expiry, instantly revocable
+- **Hosted Remote MCP (`POST /mcp`)** + local stdio MCP (`mcp/server.mjs`): zero-install Streamable HTTP JSON-RPC 2.0 secured by the same prefix-scoped `ep_` tokens
+- **OpenAPI 3.1 (`GET /agent/openapi.json`) + bundled [`SKILL.md`](./skills/edgepost-agent/SKILL.md)** for Dify, n8n, GPT Actions, Claude Code, and Codex
 - `GET /agent/otp` — newest verification code, supports long-poll (`wait_ms`)
 - `GET /agent/links` — login / verify / magic-link URLs, ranked
 - `GET /agent/latest` — sanitized mail JSON for LLM consumption
-- `POST /agent/send` — send from an in-scope alias
+- `POST /agent/send` — send or **thread-reply (`reply_to_id`)** with **`Idempotency-Key`** deduplication (prevents duplicate sends on retries)
 - **Prompt-injection sanitizer**: Cloudflare native `HTMLRewriter` (with nesting-aware DOM state-machine fallback) strips zero-width chars, HTML comments, `hidden`/`aria-hidden`, CSS-hidden (`display:none`, `color:transparent`, off-screen, comment-obfuscated) subtrees; flags and quotes injection payloads
-- **Scheduled Cron maintenance**: daily `scheduled()` trigger auto-purges expired trash/spam (cascading D1 chunks & R2 objects) and stale rate-limit rows
+- **Scheduled Cron maintenance**: daily `scheduled()` trigger auto-purges expired trash/spam (cascading D1 chunks & R2 objects), stale rate-limit rows, and 24h idempotency records
 - **Event webhook** (`mail.received`) with HMAC signature — wake n8n / Dify / your bot instead of polling
-- **MCP server** included (`mcp/server.mjs`), so Claude/Cursor can read your OTP directly
 
 ---
 
@@ -124,12 +126,13 @@ All deployment-specific values are env vars — nothing is hard-coded.
 
 | Var | Required | Meaning |
 | :--- | :--- | :--- |
-| `MAIL_DOMAIN` | ✅ | Domain routed to this Worker (`mail.example.com`) |
+| `MAIL_DOMAIN` | ✅ | Primary domain routed to this Worker (`mail.example.com`) |
+| `MAIL_DOMAINS` | — | Optional comma-separated list for multi-domain hosting (`a.com,b.xyz`) |
 | `WEB_PASSWORD` | ✅ | Webmail login password (use a secret) |
 | `MAIL_API_TOKEN` | ✅ | Admin Bearer token for API + token management |
 | `SESSION_SECRET` | ✅ | HMAC key for session cookies |
 | `DEFAULT_FROM` | — | `EdgePost <hello@mail.example.com>` |
-| `MAIL_PROVIDER` | — | `resend` (default) / `brevo` / `mailgun` / `ses` / `smtp2go` |
+| `MAIL_PROVIDER` | — | `resend` (default) / `cloudflare` (`SEND_EMAIL` binding) / `brevo` / `mailgun` / `ses` / `smtp2go` |
 | `MAIL_PROVIDER_FALLBACK` | — | Comma-separated fallback chain (server errors only) |
 | `FORWARD_TARGETS` | — | Keep a copy elsewhere, e.g. `you@gmail.com` |
 | `PUBLIC_BASE_URL` | — | Public URL used in notifications |

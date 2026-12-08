@@ -38,13 +38,17 @@ export function renderIndexHtml(cfg = {}) {
   const short = String(cfg.short || title);
   const provider = String(cfg.provider || "resend").toUpperCase();
   const maxAttMb = Number(cfg.maxAttachmentMb || 12);
+  const primaryDomain = String(cfg.domain || "");
+  const domains = Array.isArray(cfg.domains) && cfg.domains.length ? cfg.domains.map(String) : (primaryDomain ? [primaryDomain] : []);
   const payload = {
-    domain: String(cfg.domain || ""),
+    domain: primaryDomain,
+    domains,
     brandTitle: title,
     brandShort: short,
     defaultFromName: String(cfg.defaultFromName || ""),
     provider: String(cfg.provider || "resend"),
     maxAttachmentMb: maxAttMb,
+    aiEnabled: Boolean(cfg.aiEnabled),
   };
   return WEB_HTML_TEMPLATE.split("__BRAND_TITLE__")
     .join(title)

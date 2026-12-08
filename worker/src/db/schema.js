@@ -233,6 +233,20 @@ export async function ensureSchema(db) {
     .run();
   await db.prepare(`INSERT OR IGNORE INTO mailbox_state (id, version, updated_at) VALUES (1, 1, 0)`).run();
 
+  await db
+    .prepare(
+      `CREATE TABLE IF NOT EXISTS send_idempotency (
+        idem_key TEXT PRIMARY KEY,
+        token_id INTEGER NOT NULL DEFAULT 0,
+        payload_hash TEXT NOT NULL,
+        status_code INTEGER NOT NULL,
+        response_json TEXT NOT NULL,
+        created_at INTEGER NOT NULL
+      )`
+    )
+    .run();
+  await db.prepare(`CREATE INDEX IF NOT EXISTS idx_send_idem_time ON send_idempotency(created_at)`).run();
+
   await db.prepare(`CREATE INDEX IF NOT EXISTS idx_sent_time ON sent_emails(sent_at DESC)`).run();
   await db.prepare(`CREATE INDEX IF NOT EXISTS idx_sent_thread_key ON sent_emails(thread_key, sent_at DESC)`).run();
 

@@ -68,7 +68,7 @@ const TOOLS = [
   },
   {
     name: "send_mail",
-    description: "Send mail from an alias inside this token's scope.",
+    description: "Send mail from an alias inside this token's scope (supports idempotency_key and optional reply_to_id).",
     inputSchema: {
       type: "object",
       properties: {
@@ -76,18 +76,34 @@ const TOOLS = [
         to: { type: "string" },
         subject: { type: "string" },
         text: { type: "string" },
+        reply_to_id: { type: "number", description: "optional inbound email id to thread-reply to" },
+        idempotency_key: { type: "string", description: "optional key to prevent duplicate delivery on retry" },
       },
-      required: ["from", "to", "subject", "text"],
+      required: ["text"],
+    },
+  },
+  {
+    name: "reply_mail",
+    description: "Reply to an existing inbound email id with automatic In-Reply-To/References threading and idempotency.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        reply_to_id: { type: "number" },
+        text: { type: "string" },
+        subject: { type: "string" },
+        idempotency_key: { type: "string" },
+      },
+      required: ["reply_to_id", "text"],
     },
   },
 ];
 
-async function api(pathname, { method = "GET", body } = {}) {
+async function api(pathname, { method = "GET", body, headers = {} } = {}) {
   if (!BASE) throw new Error("EDGEPOST_URL is not set");
   if (!TOKEN) throw new Error("EDGEPOST_TOKEN is not set");
   const res = await fetch(`${BASE}${pathname}`, {
     method,
-    headers: { Authorization: `Bearer ${TOKEN}`, "Content-Type": "application/json" },
+    headers: { Authorization: `Bearer ${TOKEN}`, "Content-Type": "application/json", ...headers },
     body: body ? JSON.stringify(body) : undefined,
   });
   const data = await res.json().catch(() => ({}));
@@ -116,7 +132,18 @@ async function callTool(name, args = {}) {
       return { ok: true, item: hit };
     }
     case "send_mail":
-      return api("/agent/send", { method: "POST", body: { from: args.from, to: [args.to], subject: args.subject, text: args.text } });
+    case "reply_mail": {
+      const headers = args.idempotency_key ? { "Idempotency-Key": String(args.idempotency_key) } : {};
+      const body = {
+        ...(args.from ? { from: args.from } : {}),
+        ...(args.to ? { to: [args.to] } : {}),
+        ...(args.subject ? { subject: args.subject } : {}),
+        ...(args.reply_to_id ? { reply_to_id: args.reply_to_id } : {}),
+        ...(args.idempotency_key ? { idempotency_key: args.idempotency_key } : {}),
+        text: args.text,
+      };
+      return api("/agent/send", { method: "POST", body, headers });
+    }
     default:
       throw new Error(`unknown tool: ${name}`);
   }

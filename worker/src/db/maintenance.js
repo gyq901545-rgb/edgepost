@@ -82,6 +82,10 @@ export async function runScheduledMaintenance(env, cfg, nowMs = Date.now()) {
     .run();
   const cleanedOrphanChunks = Number(orphanDel.meta?.changes || 0);
 
+  const idemCutoff = nowMs - DAY_MS;
+  const idemDel = await db.prepare(`DELETE FROM send_idempotency WHERE created_at < ?`).bind(idemCutoff).run();
+  const cleanedIdempotencyRows = Number(idemDel.meta?.changes || 0);
+
   const expRow = await db
     .prepare(`SELECT COUNT(*) AS cnt FROM agent_tokens WHERE expires_at > 0 AND expires_at <= ? AND revoked_at = 0`)
     .bind(nowMs)
@@ -95,6 +99,7 @@ export async function runScheduledMaintenance(env, cfg, nowMs = Date.now()) {
     purged_spam: purgedSpam,
     cleaned_usage_rows: cleanedUsageRows,
     cleaned_orphan_chunks: cleanedOrphanChunks,
+    cleaned_idempotency_rows: cleanedIdempotencyRows,
     expired_tokens: expiredTokens,
   };
 }

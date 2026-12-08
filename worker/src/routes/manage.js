@@ -31,12 +31,15 @@ export async function handleManageRoutes(ctx) {
   if (request.method === "POST" && path === "/aliases") {
     const b = await readJsonBody(request);
     const rawAddr = boundedString(b.address, 256).toLowerCase();
-    const address = rawAddr.includes("@") ? rawAddr : rawAddr ? `${rawAddr}@${cfg.domain}` : "";
+    const allowedDomains = Array.isArray(cfg.domains) && cfg.domains.length ? cfg.domains : [cfg.domain];
+    const reqDomain = boundedString(b.domain, 120).toLowerCase();
+    const fallbackDomain = reqDomain && allowedDomains.includes(reqDomain) ? reqDomain : cfg.domain;
+    const address = rawAddr.includes("@") ? rawAddr : rawAddr ? `${rawAddr}@${fallbackDomain}` : "";
     const atIdx = address.lastIndexOf("@");
     const localPart = atIdx > 0 ? address.slice(0, atIdx) : "";
     const addrDomain = atIdx > 0 ? address.slice(atIdx + 1) : "";
-    if (!address || addrDomain !== cfg.domain || !/^[a-z0-9._+-]+$/.test(localPart)) {
-      return Response.json({ ok: false, error: `请输入合法的 @${cfg.domain} 别名地址` }, { status: 400 });
+    if (!address || !allowedDomains.includes(addrDomain) || !/^[a-z0-9._+-]+$/.test(localPart)) {
+      return Response.json({ ok: false, error: `请输入合法的别名地址（支持域名：${allowedDomains.map((d) => `@${d}`).join(" / ")}）` }, { status: 400 });
     }
     if (!userCanAccessAddress(user, address)) {
       return Response.json({ ok: false, error: "当前账号无权管理该别名范围" }, { status: 403 });

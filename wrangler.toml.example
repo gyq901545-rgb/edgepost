@@ -15,20 +15,25 @@ database_id = "<your-d1-database-id>"
 # binding = "ATTACH_BUCKET"
 # bucket_name = "edgepost-attachments"
 
-# Optional: Workers AI for auto-translation to Chinese.
+# Optional: Workers AI for auto-translation, email summarization, and draft replies.
 # [ai]
 # binding = "AI"
 
-# Daily maintenance Cron Trigger (03:00 UTC): purges trash/spam past retention & stale rate-limit rows.
+# Optional: Cloudflare native Email Service outbound binding (when MAIL_PROVIDER = "cloudflare").
+# [[send_email]]
+# name = "SEND_EMAIL"
+
+# Daily maintenance Cron Trigger (03:00 UTC): purges trash/spam past retention & stale rate-limit/idempotency rows.
 [triggers]
 crons = ["0 3 * * *"]
 
 [vars]
 # Required ──────────────────────────────────────────────────────────────
-MAIL_DOMAIN = "mail.example.com"          # the domain whose Email Routing points here
+MAIL_DOMAIN = "mail.example.com"          # primary domain whose Email Routing points here
+# MAIL_DOMAINS = "mail.example.com,alt.example.org"  # optional comma-separated multi-domain list
 DEFAULT_FROM = "EdgePost <hello@mail.example.com>"
 
-# Outbound provider (resend | brevo | mailgun | ses | smtp2go) ────────────
+# Outbound provider (resend | cloudflare | brevo | mailgun | ses | smtp2go)
 MAIL_PROVIDER = "resend"
 # MAIL_PROVIDER_FALLBACK = "brevo"
 # MAILGUN_DOMAIN = "mail.example.com"     # required if MAIL_PROVIDER = "mailgun"

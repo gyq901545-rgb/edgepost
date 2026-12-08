@@ -1,10 +1,14 @@
     // Deployment identity injected by the Worker (see renderIndexHtml).
     const EP = window.__EDGEPOST__ || {};
     const EP_DOMAIN = EP.domain || "example.com";
+    const EP_DOMAINS = Array.isArray(EP.domains) && EP.domains.length ? EP.domains : [EP_DOMAIN];
     const EP_FROM_NAME = EP.defaultFromName || "";
     const BASE_TITLE = EP.brandTitle || document.title || "EdgePost";
     const PAGE_SIZE = 30;
     const POLL_MS = 1000;
+    const TAB_ID = "t-" + Math.random().toString(36).slice(2, 10);
+    const POLL_LEADER_KEY = "edgepost_poll_leader_v1";
+    const SYNC_CHANNEL = typeof BroadcastChannel === "function" ? new BroadcastChannel("edgepost_sync_v1") : null;
 
     let activeTab = "inbox"; // inbox | starred | archive | spam | trash | sent | drafts
     let currentDetail = null;
@@ -58,6 +62,54 @@
       $("themeBtn").textContent = darkTheme ? "☀️" : "🌙";
     }
     applyTheme();
+
+    function getSelectedDomain(selectId) {
+      if (EP_DOMAINS.length <= 1) return EP_DOMAIN;
+      const sel = $(selectId);
+      const val = sel && sel.value ? String(sel.value).trim().toLowerCase() : "";
+      return EP_DOMAINS.includes(val) ? val : EP_DOMAIN;
+    }
+
+    function initDomainSelectors() {
+      if (EP_DOMAINS.length <= 1) return;
+      const optsHtml = EP_DOMAINS.map((d) => '<option value="' + esc(d) + '">@' + esc(d) + "</option>").join("");
+      const fromSel = $("fromDomainSelect");
+      const aliasSel = $("aliasDomainSelect");
+      if (fromSel) {
+        fromSel.innerHTML = optsHtml;
+        fromSel.value = EP_DOMAIN;
+        fromSel.classList.remove("hidden");
+        $("fromDomainStatic")?.classList.add("hidden");
+      }
+      if (aliasSel) {
+        aliasSel.innerHTML = optsHtml;
+        aliasSel.value = EP_DOMAIN;
+        aliasSel.classList.remove("hidden");
+      }
+    }
+    initDomainSelectors();
+
+    function releasePollLeadership() {
+      try {
+        const cur = JSON.parse(localStorage.getItem(POLL_LEADER_KEY) || "null");
+        if (cur && cur.id === TAB_ID) localStorage.removeItem(POLL_LEADER_KEY);
+      } catch {}
+    }
+
+    function claimOrYieldPollLeader(queryStr) {
+      if (!SYNC_CHANNEL) return true;
+      try {
+        const now = Date.now();
+        const cur = JSON.parse(localStorage.getItem(POLL_LEADER_KEY) || "null");
+        if (cur && cur.id !== TAB_ID && cur.queryKey === queryStr && now - Number(cur.ts || 0) < 3200) {
+          return false;
+        }
+        localStorage.setItem(POLL_LEADER_KEY, JSON.stringify({ id: TAB_ID, queryKey: queryStr, ts: now }));
+      } catch {}
+      return true;
+    }
+
+    window.addEventListener("beforeunload", releasePollLeadership);
 
     function showToast(msg, ms = 2600) {
       const t = $("toast");
@@ -228,13 +280,14 @@
         return s;
       };
       const base = rawNote || words[Math.floor(Math.random() * words.length)];
-      const addr = base + "-" + randStr(5) + "@" + EP_DOMAIN;
+      const chosenDomain = getSelectedDomain("aliasDomainSelect");
+      const addr = base + "-" + randStr(5) + "@" + chosenDomain;
       lastGeneratedAlias = addr;
       $("aliasAddrText").textContent = addr;
       $("aliasResultWrap").classList.remove("hidden");
       copyText(addr, "新邮箱已生成入账并复制");
       try {
-        await api("/aliases", { method: "POST", body: JSON.stringify({ address: addr, note: rawNoteInput || "快速生成" }) });
+        await api("/aliases", { method: "POST", body: JSON.stringify({ address: addr, domain: chosenDomain, note: rawNoteInput || "快速生成" }) });
       } catch {}
     }
 
@@ -486,19 +539,59 @@
       }
     }
 
-    async function loadInbox(opts = {}) {
+    function applyInboxData(data, opts = {}) {
       const silent = Boolean(opts.silent);
       const append = Boolean(opts.append);
-      if (silent && pollInFlight) return;
-      if (!isFolderTab(activeTab)) return;
-      pollInFlight = true;
-      lastPollAt = Date.now();
-      const box = $("mailList");
-      const q = $("searchInput").value.trim();
-      $("clearSearchBtn").classList.toggle("hidden", !q && !unreadOnly && !hasAttOnly && !activeLabelFilter);
-      if (!silent && !append) {
-        box.innerHTML = '<div class="empty-state">正在读取云端邮件...</div>';
+      const items = data.items || [];
+      const total = Number(data.total ?? items.length);
+      const unreadCount = Number(data.unread_count ?? 0);
+      inboxTotal = total;
+      inboxHasMore = Boolean(data.has_more);
+      if (Array.isArray(data.all_labels)) {
+        allLabelsCache = data.all_labels;
+        renderLabelFilterChips();
       }
+      updateFolderCounts(data.counts || { inbox_unread: unreadCount });
+      $("listCount").textContent = "共 " + total + " 封" + (activeTab === "inbox" && unreadCount > 0 ? "（" + unreadCount + " 未读）" : "");
+
+      if (append) {
+        const existing = new Set(inboxItemsCache.map((x) => x.id));
+        for (const it of items) { if (!existing.has(it.id)) inboxItemsCache.push(it); }
+        lastInboxSig = buildInboxSig(inboxItemsCache, total, unreadCount, data.counts);
+        renderInboxCards(inboxItemsCache);
+        updatePaginationUI();
+        backfillInboxTranslations(items);
+        return;
+      }
+
+      const newestId = (activeTab === "inbox" && items.length) ? Math.max(...items.map((x) => x.id)) : 0;
+      const isBrandNew = activeTab === "inbox" && silent && lastKnownMaxId > 0 && newestId > lastKnownMaxId;
+      if (newestId > lastKnownMaxId) lastKnownMaxId = newestId;
+
+      const sig = buildInboxSig(items, total, unreadCount, data.counts);
+      if (silent && sig === lastInboxSig) {
+        updatePaginationUI();
+        return;
+      }
+      lastInboxSig = sig;
+      inboxItemsCache = items;
+      if (focusedIdx >= items.length) focusedIdx = items.length - 1;
+      renderInboxCards(items);
+      updatePaginationUI();
+      backfillInboxTranslations(items);
+
+      if (isBrandNew) {
+        const topMail = items[0];
+        const subj = (autoTranslate && topMail.subject_zh) ? topMail.subject_zh : (topMail.subject || "新邮件");
+        const otpHint = topMail.otp_code ? (" · 验证码 " + topMail.otp_code) : "";
+        showToast("📩 收到新邮件：" + subj.slice(0, 32) + otpHint, 4500);
+        document.title = "[新邮件" + (topMail.otp_code ? " " + topMail.otp_code : "") + "] " + BASE_TITLE;
+        fireDesktopNotification(topMail);
+      }
+    }
+
+    function buildCurrentInboxQueryStr(append = false) {
+      const q = $("searchInput").value.trim();
       const limit = append ? PAGE_SIZE : Math.max(PAGE_SIZE, inboxItemsCache.length || PAGE_SIZE);
       const offset = append ? inboxItemsCache.length : 0;
       const params = new URLSearchParams({ folder: activeTab, limit: String(limit), offset: String(offset) });
@@ -507,7 +600,42 @@
       if (hasAttOnly) params.set("has_attachment", "1");
       if (activeLabelFilter) params.set("label", activeLabelFilter);
       if (groupedView) params.set("grouped", "1");
-      const queryStr = params.toString();
+      return params.toString();
+    }
+
+    if (SYNC_CHANNEL) {
+      SYNC_CHANNEL.onmessage = (ev) => {
+        const msg = ev && ev.data;
+        if (!msg || msg.sender === TAB_ID || msg.type !== "inbox_data") return;
+        if (!isFolderTab(activeTab) || $("appView").classList.contains("hidden")) return;
+        const myQuery = buildCurrentInboxQueryStr(false);
+        if (msg.queryKey !== myQuery) return;
+        lastInboxEtag = msg.etag || "";
+        lastInboxQueryKey = msg.queryKey;
+        lastPollAt = Date.now();
+        applyInboxData(msg.data, { silent: true, append: false });
+      };
+    }
+
+    async function loadInbox(opts = {}) {
+      const silent = Boolean(opts.silent);
+      const append = Boolean(opts.append);
+      if (silent && pollInFlight) return;
+      if (!isFolderTab(activeTab)) return;
+      const q = $("searchInput").value.trim();
+      const queryStr = buildCurrentInboxQueryStr(append);
+      // Coalesce silent 1-second polls across sibling browser tabs via BroadcastChannel leader lease
+      if (silent && !append && !claimOrYieldPollLeader(queryStr)) {
+        lastPollAt = Date.now();
+        return;
+      }
+      pollInFlight = true;
+      lastPollAt = Date.now();
+      const box = $("mailList");
+      $("clearSearchBtn").classList.toggle("hidden", !q && !unreadOnly && !hasAttOnly && !activeLabelFilter);
+      if (!silent && !append) {
+        box.innerHTML = '<div class="empty-state">正在读取云端邮件...</div>';
+      }
       try {
         const reqHeaders = { "Content-Type": "application/json" };
         if (silent && !append && lastInboxEtag && lastInboxQueryKey === queryStr) {
@@ -519,6 +647,7 @@
         });
         if (res.status === 401) {
           stopAutoPoll();
+          releasePollLeadership();
           lastInboxEtag = "";
           lastInboxQueryKey = "";
           $("appView").classList.add("hidden");
@@ -533,53 +662,13 @@
         if (!append) {
           lastInboxEtag = res.headers.get("ETag") || "";
           lastInboxQueryKey = queryStr;
+          if (SYNC_CHANNEL) {
+            try {
+              SYNC_CHANNEL.postMessage({ type: "inbox_data", sender: TAB_ID, queryKey: queryStr, etag: lastInboxEtag, data });
+            } catch {}
+          }
         }
-        const items = data.items || [];
-        const total = Number(data.total ?? items.length);
-        const unreadCount = Number(data.unread_count ?? 0);
-        inboxTotal = total;
-        inboxHasMore = Boolean(data.has_more);
-        if (Array.isArray(data.all_labels)) {
-          allLabelsCache = data.all_labels;
-          renderLabelFilterChips();
-        }
-        updateFolderCounts(data.counts || { inbox_unread: unreadCount });
-        $("listCount").textContent = "共 " + total + " 封" + (activeTab === "inbox" && unreadCount > 0 ? "（" + unreadCount + " 未读）" : "");
-
-        if (append) {
-          const existing = new Set(inboxItemsCache.map((x) => x.id));
-          for (const it of items) { if (!existing.has(it.id)) inboxItemsCache.push(it); }
-          lastInboxSig = buildInboxSig(inboxItemsCache, total, unreadCount, data.counts);
-          renderInboxCards(inboxItemsCache);
-          updatePaginationUI();
-          backfillInboxTranslations(items);
-          return;
-        }
-
-        const newestId = (activeTab === "inbox" && items.length) ? Math.max(...items.map((x) => x.id)) : 0;
-        const isBrandNew = activeTab === "inbox" && silent && lastKnownMaxId > 0 && newestId > lastKnownMaxId;
-        if (newestId > lastKnownMaxId) lastKnownMaxId = newestId;
-
-        const sig = buildInboxSig(items, total, unreadCount, data.counts);
-        if (silent && sig === lastInboxSig) {
-          updatePaginationUI();
-          return;
-        }
-        lastInboxSig = sig;
-        inboxItemsCache = items;
-        if (focusedIdx >= items.length) focusedIdx = items.length - 1;
-        renderInboxCards(items);
-        updatePaginationUI();
-        backfillInboxTranslations(items);
-
-        if (isBrandNew) {
-          const topMail = items[0];
-          const subj = (autoTranslate && topMail.subject_zh) ? topMail.subject_zh : (topMail.subject || "新邮件");
-          const otpHint = topMail.otp_code ? (" · 验证码 " + topMail.otp_code) : "";
-          showToast("📩 收到新邮件：" + subj.slice(0, 32) + otpHint, 4500);
-          document.title = "[新邮件" + (topMail.otp_code ? " " + topMail.otp_code : "") + "] " + BASE_TITLE;
-          fireDesktopNotification(topMail);
-        }
+        applyInboxData(data, { silent, append });
       } catch (err) {
         if (!silent && err.message !== "unauthorized") {
           box.innerHTML = '<div class="empty-state" style="color:var(--err)">加载失败：' + esc(err.message) + '</div>';
@@ -1048,6 +1137,8 @@
 
     async function openDetail(id) {
       document.title = BASE_TITLE;
+      const aiBox = $("mAiSummaryBox");
+      if (aiBox) { aiBox.classList.add("hidden"); aiBox.innerHTML = ""; }
       try {
         const data = await api("/message/" + id);
         const it = data.item;
@@ -1674,7 +1765,9 @@
     };
 
     document.addEventListener("visibilitychange", () => {
-      if (!document.hidden) {
+      if (document.hidden) {
+        releasePollLeadership();
+      } else {
         document.title = BASE_TITLE;
         if (autoRefresh && isFolderTab(activeTab) && !$("appView").classList.contains("hidden") && Date.now() - lastPollAt > 400) loadInbox({ silent: true });
       }
@@ -1715,8 +1808,13 @@
       if (!currentDetail) return;
       const m = String(currentDetail.sender || "").match(/<([^>]+)>/);
       const replyAddr = m ? m[1] : currentDetail.sender;
-      const recPrefix = String(currentDetail.recipient || ("dev@" + EP_DOMAIN)).split("@")[0];
+      const recParts = String(currentDetail.recipient || ("dev@" + EP_DOMAIN)).split("@");
+      const recPrefix = recParts[0];
+      const recDomain = (recParts[1] || "").toLowerCase();
       $("fromPrefix").value = recPrefix || "dev";
+      if (EP_DOMAINS.length > 1 && EP_DOMAINS.includes(recDomain) && $("fromDomainSelect")) {
+        $("fromDomainSelect").value = recDomain;
+      }
       $("toInput").value = replyAddr;
       const subj = currentDetail.subject || "";
       $("subjectInput").value = /^re:/i.test(subj) ? subj : ("Re: " + subj);
@@ -1736,8 +1834,13 @@
     function fillForwardFromCurrent() {
       if (!currentDetail) return;
       const it = currentDetail;
-      const recPrefix = String(it.recipient || ("dev@" + EP_DOMAIN)).split("@")[0];
+      const recParts = String(it.recipient || ("dev@" + EP_DOMAIN)).split("@");
+      const recPrefix = recParts[0];
+      const recDomain = (recParts[1] || "").toLowerCase();
       $("fromPrefix").value = recPrefix || "dev";
+      if (EP_DOMAINS.length > 1 && EP_DOMAINS.includes(recDomain) && $("fromDomainSelect")) {
+        $("fromDomainSelect").value = recDomain;
+      }
       $("toInput").value = "";
       const subj = it.subject || "";
       $("subjectInput").value = /^fwd:/i.test(subj) ? subj : ("Fwd: " + subj);
@@ -1762,6 +1865,62 @@
     }
 
     $("mReply").onclick = fillReplyFromCurrent;
+    $("mAiSumBtn").onclick = async () => {
+      if (!currentDetail) return;
+      const btn = $("mAiSumBtn");
+      const box = $("mAiSummaryBox");
+      btn.disabled = true;
+      btn.textContent = "✨ 总结中...";
+      try {
+        const res = await api("/ai/assist/" + currentDetail.id, {
+          method: "POST",
+          body: JSON.stringify({ mode: "summarize" }),
+        });
+        const urgMap = { high: "🔴 高优先级", normal: "🟡 普通", low: "🟢 低优先级" };
+        const itemsHtml = Array.isArray(res.action_items) && res.action_items.length
+          ? '<ul style="margin:4px 0 0 18px;padding:0;font-size:0.82rem">' + res.action_items.map((x) => "<li>" + esc(x) + "</li>").join("") + "</ul>"
+          : "";
+        const warnHtml = res.safe === false
+          ? '<div style="font-size:0.75rem;color:var(--err)">⚠️ 检测到可疑隐藏注入文本，已自动剥离后总结</div>'
+          : "";
+        box.innerHTML =
+          '<div style="display:flex;justify-content:space-between;width:100%;align-items:center;gap:8px">' +
+            '<strong>✨ AI 要点摘要 · ' + esc(urgMap[res.urgency] || "普通") + "</strong>" +
+            '<span style="font-size:0.72rem;color:var(--text-muted)">' + esc(res.model || "") + "</span>" +
+          "</div>" +
+          '<div style="font-size:0.84rem;line-height:1.5">' + esc(res.summary || "") + "</div>" +
+          itemsHtml + warnHtml;
+        box.classList.remove("hidden");
+      } catch (err) {
+        showToast("AI 摘要失败：" + err.message);
+      } finally {
+        btn.disabled = false;
+        btn.textContent = "✨ AI 摘要";
+      }
+    };
+    $("mAiDraftBtn").onclick = async () => {
+      if (!currentDetail) return;
+      const btn = $("mAiDraftBtn");
+      btn.disabled = true;
+      btn.textContent = "✍️ 拟稿中...";
+      try {
+        const res = await api("/ai/assist/" + currentDetail.id, {
+          method: "POST",
+          body: JSON.stringify({ mode: "draft_reply", tone: "concise" }),
+        });
+        fillReplyFromCurrent();
+        if (res.draft_reply && res.draft_reply.subject) $("subjectInput").value = res.draft_reply.subject;
+        if (res.draft_reply && res.draft_reply.text) {
+          $("textInput").value = res.draft_reply.text + "\n\n--- 原邮件 ---\n" + (currentDetail.text_body || "").slice(0, 800);
+        }
+        showToast("✍️ AI 回复草稿已填入，请确认后再点击发送", 4000);
+      } catch (err) {
+        showToast("AI 拟回复失败：" + err.message);
+      } finally {
+        btn.disabled = false;
+        btn.textContent = "✍️ AI 拟回复";
+      }
+    };
     $("mForward").onclick = fillForwardFromCurrent;
     $("mStarBtn").onclick = () => { if (currentDetail) toggleStar([currentDetail.id], !currentDetail.is_starred); };
     $("mArchiveBtn").onclick = async () => {
@@ -1839,7 +1998,7 @@
           const b64 = await readFileAsBase64(f);
           attachments.push({ filename: f.name, content: b64, content_type: f.type || "application/octet-stream" });
         }
-        const payload = { from_prefix: prefix, from_name: name, to: toList, subject, text };
+        const payload = { from_prefix: prefix, from_domain: getSelectedDomain("fromDomainSelect"), from_name: name, to: toList, subject, text };
         if (ccList.length) payload.cc = ccList;
         if (bccList.length) payload.bcc = bccList;
         if ($("mdModeChk").checked) payload.is_markdown = true;

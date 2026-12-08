@@ -6,21 +6,31 @@
  * cookie / MAIL_API_TOKEN for token management.
  *
  * Endpoints
- *   GET  /agent/me                token self-check (scope + perms)
+ *   GET  /agent/openapi.json      machine-readable OpenAPI 3.1 schema (public)
+ *   GET  /agent/me                token self-check (scope + perms + domains)
  *   GET  /agent/latest            newest mails in scope (subject/otp/links/safe text)
  *   GET  /agent/otp               newest OTP (supports wait_ms long-poll)
  *   GET  /agent/links             newest action links (login / verify)
- *   POST /agent/send              send mail from an in-scope alias (perm: send)
+ *   POST /agent/send              send / thread-reply with optional Idempotency-Key (perm: send)
  *   GET  /agent/tokens            list tokens            [admin]
  *   POST /agent/tokens            create token           [admin]
  *   POST /agent/tokens/revoke     revoke token           [admin]
  */
 import { verifyToken, createToken, listTokens, revokeToken, canReadPrefix, hasPerm, buildPrefixSqlClause, ALL_PERMS } from "./tokens.js";
 import { sanitizeForLLMAsync } from "./sanitize.js";
-import { readJsonBody, clampInt } from "../validate.js";
+import { buildOpenApiSpec } from "./openapi.js";
+import { extractEmailAddress, normalizeMessageId } from "../mail/mime.js";
+import { readJsonBody, clampInt, parsePositiveInt } from "../validate.js";
 
-function json(data, status = 200) {
-  return Response.json(data, { status, headers: { "Cache-Control": "no-store" } });
+const _enc = new TextEncoder();
+
+async function sha256Hex(str) {
+  const buf = await crypto.subtle.digest("SHA-256", _enc.encode(String(str || "")));
+  return [...new Uint8Array(buf)].map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+function json(data, status = 200, extraHeaders = {}) {
+  return Response.json(data, { status, headers: { "Cache-Control": "no-store", ...extraHeaders } });
 }
 
 function resolveRequestedPrefixes(identity, queryPrefix) {
@@ -102,6 +112,221 @@ async function mapAgentMail(row, { includeBody = true, sanitize = true } = {}) {
 }
 
 /**
+ * Shared agent query & send operations reused by both REST `/agent/*` and Hosted MCP `/mcp`.
+ */
+export async function queryAgentLatest(db, identity, cfg, opts = {}) {
+  if (!hasPerm(identity, "read")) return { status: 403, body: { ok: false, error: "token lacks 'read' permission" } };
+  const scope = resolveRequestedPrefixes(identity, opts.prefix);
+  if (!scope.ok) return { status: scope.status, body: { ok: false, error: scope.error } };
+  const since = Number.isFinite(Number(opts.since))
+    ? Number(opts.since)
+    : Date.now() - Math.max(1, Math.min(Number(opts.since_minutes || 30), 10080)) * 60000;
+  const rows = await latestRows(db, {
+    prefixes: scope.prefixes,
+    since,
+    limit: clampInt(opts.limit, 5, 1, 50),
+    onlyOtp: Boolean(opts.onlyOtp),
+    onlyAction: Boolean(opts.onlyAction),
+  });
+  const scopedRows = rows.filter((r) => canReadPrefix(identity, r.recipient));
+  const items = await Promise.all(scopedRows.map((r) => mapAgentMail(r, { sanitize: cfg.agent.sanitizeForLLM })));
+  return { status: 200, body: { ok: true, count: items.length, items } };
+}
+
+export async function queryAgentOtp(db, identity, opts = {}) {
+  if (!hasPerm(identity, "otp")) return { status: 403, body: { ok: false, error: "token lacks 'otp' permission" } };
+  const scope = resolveRequestedPrefixes(identity, opts.prefix);
+  if (!scope.ok) return { status: scope.status, body: { ok: false, error: scope.error } };
+  const since = Number.isFinite(Number(opts.since))
+    ? Number(opts.since)
+    : Date.now() - Math.max(1, Math.min(Number(opts.since_minutes || 10), 10080)) * 60000;
+  const waitMs = Math.max(0, Math.min(Number(opts.wait_ms || 0), 25000));
+  const deadline = Date.now() + waitMs;
+  for (;;) {
+    const rows = await latestRows(db, { prefixes: scope.prefixes, since, limit: 10, onlyOtp: true });
+    const hit = rows.find((r) => canReadPrefix(identity, r.recipient) && r.otp_code);
+    if (hit) {
+      return {
+        status: 200,
+        body: {
+          ok: true,
+          found: true,
+          otp: hit.otp_code,
+          to: hit.recipient,
+          from: hit.sender,
+          subject: hit.subject,
+          received_at: hit.received_at,
+          id: hit.id,
+        },
+      };
+    }
+    if (Date.now() >= deadline) return { status: 200, body: { ok: true, found: false, otp: "", waited_ms: waitMs } };
+    await new Promise((r) => setTimeout(r, 1200));
+  }
+}
+
+export async function queryAgentLinks(db, identity, cfg, opts = {}) {
+  if (!hasPerm(identity, "links")) return { status: 403, body: { ok: false, error: "token lacks 'links' permission" } };
+  const scope = resolveRequestedPrefixes(identity, opts.prefix);
+  if (!scope.ok) return { status: scope.status, body: { ok: false, error: scope.error } };
+  const since = Number.isFinite(Number(opts.since))
+    ? Number(opts.since)
+    : Date.now() - Math.max(1, Math.min(Number(opts.since_minutes || 30), 10080)) * 60000;
+  const rows = await latestRows(db, { prefixes: scope.prefixes, since, limit: 10, onlyAction: true });
+  const scopedRows = rows.filter((r) => canReadPrefix(identity, r.recipient));
+  const items = await Promise.all(
+    scopedRows.map(async (r) => {
+      const m = await mapAgentMail(r, { includeBody: false, sanitize: cfg.agent.sanitizeForLLM });
+      return { id: m.id, to: m.to, from: m.from, subject: m.subject, received_at: m.received_at, primary_link: m.primary_link, action_links: m.action_links };
+    })
+  );
+  return { status: 200, body: { ok: true, count: items.length, items } };
+}
+
+export async function readAgentMessage(db, identity, cfg, rawId) {
+  if (!hasPerm(identity, "read")) return { status: 403, body: { ok: false, error: "token lacks 'read' permission" } };
+  const id = parsePositiveInt(rawId);
+  if (id === null) return { status: 400, body: { ok: false, error: "invalid message id" } };
+  const row = await db
+    .prepare(
+      `SELECT id, recipient, sender, subject, subject_zh, text_body, text_zh, html_body, otp_code, links_json,
+              is_read, folder, attachment_count, received_at, message_id, auth_status
+       FROM inbound_emails WHERE id = ? AND folder != 'trash'`
+    )
+    .bind(id)
+    .first();
+  if (!row) return { status: 404, body: { ok: false, error: `message ${id} not found` } };
+  if (!canReadPrefix(identity, row.recipient)) {
+    return { status: 403, body: { ok: false, error: "message outside this token's prefix scope" } };
+  }
+  const item = await mapAgentMail(row, { sanitize: cfg.agent.sanitizeForLLM });
+  return { status: 200, body: { ok: true, item } };
+}
+
+/**
+ * @param {import("../types.js").D1Database} db
+ * @param {import("../types.js").AgentIdentity} identity
+ * @param {import("../types.js").EdgePostConfig} cfg
+ * @param {Record<string, any>} body
+ * @param {{ idempotencyKey?: string, sendMail?: (msg: import("../types.js").OutboundMessage) => Promise<import("../types.js").OutboundResult> }} [opts]
+ */
+export async function executeAgentSend(db, identity, cfg, body, opts = {}) {
+  const { idempotencyKey = "", sendMail } = opts;
+  if (!hasPerm(identity, "send")) return { status: 403, body: { ok: false, error: "token lacks 'send' permission" } };
+
+  /** @type {Record<string, any> | null} */
+  let replyRow = null;
+  if (body.reply_to_id !== undefined && body.reply_to_id !== null && String(body.reply_to_id).trim() !== "") {
+    const rid = parsePositiveInt(body.reply_to_id);
+    if (rid === null) return { status: 400, body: { ok: false, error: "invalid reply_to_id" } };
+    replyRow = await db
+      .prepare(`SELECT id, recipient, sender, subject, message_id, references_hdr FROM inbound_emails WHERE id = ? AND folder != 'trash'`)
+      .bind(rid)
+      .first();
+    if (!replyRow) return { status: 404, body: { ok: false, error: `reply_to_id ${rid} not found` } };
+    if (!canReadPrefix(identity, replyRow.recipient)) {
+      return { status: 403, body: { ok: false, error: "reply_to_id outside this token's prefix scope" } };
+    }
+  }
+
+  const allowedDomains = Array.isArray(cfg.domains) && cfg.domains.length ? cfg.domains : [cfg.domain];
+  const fromAddress = String(body.from || replyRow?.recipient || "").trim().toLowerCase();
+  const atIdx = fromAddress.lastIndexOf("@");
+  const fromDomain = atIdx > 0 ? fromAddress.slice(atIdx + 1) : "";
+  if (!fromAddress.includes("@") || !allowedDomains.includes(fromDomain)) {
+    return {
+      status: 400,
+      body: { ok: false, error: `from must be an address on allowed domain (${allowedDomains.map((d) => `@${d}`).join(", ")})` },
+    };
+  }
+  if (!canReadPrefix(identity, fromAddress)) {
+    return { status: 403, body: { ok: false, error: "from address outside this token's prefix scope" } };
+  }
+
+  const rawTo = body.to !== undefined && body.to !== null && String(body.to).trim() !== ""
+    ? body.to
+    : (replyRow ? extractEmailAddress(replyRow.sender) : "");
+  const toList = (Array.isArray(rawTo) ? rawTo : [String(rawTo || "")])
+    .map((x) => String(x || "").trim())
+    .filter(Boolean);
+  const ccList = Array.isArray(body.cc) ? body.cc.map((x) => String(x || "").trim()).filter(Boolean) : [];
+  const bccList = Array.isArray(body.bcc) ? body.bcc.map((x) => String(x || "").trim()).filter(Boolean) : [];
+  const rawSubject = String(body.subject || "").trim();
+  const subject = rawSubject || (replyRow ? (/^re:/i.test(replyRow.subject || "") ? replyRow.subject : `Re: ${replyRow.subject || ""}`) : "");
+  const text = String(body.text || "");
+  const html = String(body.html || "");
+  if (!toList.length || !subject || (!text && !html)) {
+    return { status: 400, body: { ok: false, error: "require to, subject, and text/html" } };
+  }
+
+  const inReplyTo = normalizeMessageId(body.in_reply_to || replyRow?.message_id || "");
+  const references = String(body.references || [replyRow?.references_hdr || "", inReplyTo].filter(Boolean).join(" ")).trim().slice(0, 1000);
+  /** @type {Record<string, string>} */
+  const headers = {};
+  if (inReplyTo) headers["In-Reply-To"] = inReplyTo;
+  if (references) headers["References"] = references;
+
+  const rawIdem = String(idempotencyKey || body.idempotency_key || "").trim().slice(0, 128);
+  const scopedIdemKey = rawIdem ? `${identity.tokenId}:${rawIdem}` : "";
+  let payloadHash = "";
+  if (scopedIdemKey) {
+    payloadHash = await sha256Hex(JSON.stringify({ fromAddress, toList, ccList, bccList, subject, text, html, inReplyTo }));
+    const existing = await db
+      .prepare(`SELECT payload_hash, status_code, response_json, created_at FROM send_idempotency WHERE idem_key = ?`)
+      .bind(scopedIdemKey)
+      .first();
+    if (existing && Date.now() - Number(existing.created_at || 0) < 86400 * 1000) {
+      if (existing.payload_hash !== payloadHash) {
+        return { status: 409, body: { ok: false, error: "idempotency key reused with different payload" } };
+      }
+      const cached = JSON.parse(existing.response_json || "{}");
+      return {
+        status: Number(existing.status_code || 200),
+        body: { ...cached, idempotent_replay: true },
+        headers: { "X-Idempotency-Replayed": "true" },
+      };
+    }
+  }
+
+  if (!sendMail) {
+    return { status: 500, body: { ok: false, error: "send bridge unavailable" } };
+  }
+  const r = await sendMail({
+    from: body.from_name ? `${body.from_name} <${fromAddress}>` : fromAddress,
+    to: toList,
+    cc: ccList,
+    bcc: bccList,
+    subject,
+    text,
+    html,
+    replyTo: fromAddress,
+    headers,
+  });
+  const respBody = {
+    ok: r.ok,
+    provider: r.provider,
+    id: r.id || "",
+    error: r.error || "",
+    ...(inReplyTo ? { in_reply_to: inReplyTo } : {}),
+    ...(replyRow ? { reply_to_id: replyRow.id } : {}),
+  };
+  const status = r.ok ? 200 : r.status || 502;
+  if (scopedIdemKey && r.ok) {
+    try {
+      await db
+        .prepare(
+          `INSERT INTO send_idempotency (idem_key, token_id, payload_hash, status_code, response_json, created_at)
+           VALUES (?, ?, ?, ?, ?, ?)
+           ON CONFLICT(idem_key) DO UPDATE SET payload_hash = excluded.payload_hash, status_code = excluded.status_code, response_json = excluded.response_json, created_at = excluded.created_at`
+        )
+        .bind(scopedIdemKey, Number(identity.tokenId || 0), payloadHash, status, JSON.stringify(respBody), Date.now())
+        .run();
+    } catch {}
+  }
+  return { status, body: respBody };
+}
+
+/**
  * Handle `/agent/*` endpoints (admin token management + scoped agent access).
  * @param {Request} request
  * @param {import("../types.js").EdgePostEnv} env
@@ -115,6 +340,12 @@ export async function handleAgentRoute(request, env, cfg, url, deps) {
   const path = url.pathname;
   if (!path.startsWith("/agent/")) return null;
   if (!cfg.agent.enabled) return json({ ok: false, error: "agent api disabled (set ENABLE_AGENT_API=1)" }, 403);
+
+  if (path === "/agent/openapi.json" && request.method === "GET") {
+    return Response.json(buildOpenApiSpec(cfg, url.origin), {
+      headers: { "Cache-Control": "public, max-age=300", "Access-Control-Allow-Origin": "*" },
+    });
+  }
 
   await ensureSchema(db);
 
@@ -183,102 +414,45 @@ export async function handleAgentRoute(request, env, cfg, url, deps) {
       perms: identity.perms,
       expires_at: identity.expiresAt || 0,
       domain: cfg.domain,
+      domains: cfg.domains,
     });
   }
 
   if (path === "/agent/latest" && request.method === "GET") {
-    if (!hasPerm(identity, "read")) return json({ ok: false, error: "token lacks 'read' permission" }, 403);
-    const scope = resolveRequestedPrefixes(identity, url.searchParams.get("prefix"));
-    if (!scope.ok) return json({ ok: false, error: scope.error }, scope.status);
-    const rows = await latestRows(db, {
-      prefixes: scope.prefixes,
+    const out = await queryAgentLatest(db, identity, cfg, {
+      prefix: url.searchParams.get("prefix"),
       since: sinceMs(url),
-      limit: clampInt(url.searchParams.get("limit"), 5, 1, 50),
+      limit: url.searchParams.get("limit"),
       onlyOtp: url.searchParams.get("has_otp") === "1",
       onlyAction: url.searchParams.get("has_action") === "1",
     });
-    const scopedRows = rows.filter((r) => canReadPrefix(identity, r.recipient));
-    const items = await Promise.all(scopedRows.map((r) => mapAgentMail(r, { sanitize: cfg.agent.sanitizeForLLM })));
-    return json({ ok: true, count: items.length, items });
+    return json(out.body, out.status);
   }
 
   if (path === "/agent/otp" && request.method === "GET") {
-    if (!hasPerm(identity, "otp")) return json({ ok: false, error: "token lacks 'otp' permission" }, 403);
-    const scope = resolveRequestedPrefixes(identity, url.searchParams.get("prefix"));
-    if (!scope.ok) return json({ ok: false, error: scope.error }, scope.status);
-    const since = sinceMs(url, 10);
-    // Optional long-poll: wait up to `wait_ms` for a fresh OTP.
-    const waitMs = Math.max(0, Math.min(Number(url.searchParams.get("wait_ms") || 0), 25000));
-    const deadline = Date.now() + waitMs;
-    for (;;) {
-      const rows = await latestRows(db, { prefixes: scope.prefixes, since, limit: 10, onlyOtp: true });
-      const hit = rows.find((r) => canReadPrefix(identity, r.recipient) && r.otp_code);
-      if (hit) {
-        return json({
-          ok: true,
-          found: true,
-          otp: hit.otp_code,
-          to: hit.recipient,
-          from: hit.sender,
-          subject: hit.subject,
-          received_at: hit.received_at,
-          id: hit.id,
-        });
-      }
-      if (Date.now() >= deadline) return json({ ok: true, found: false, otp: "", waited_ms: waitMs });
-      await new Promise((r) => setTimeout(r, 1200));
-    }
+    const out = await queryAgentOtp(db, identity, {
+      prefix: url.searchParams.get("prefix"),
+      since: sinceMs(url, 10),
+      wait_ms: url.searchParams.get("wait_ms"),
+    });
+    return json(out.body, out.status);
   }
 
   if (path === "/agent/links" && request.method === "GET") {
-    if (!hasPerm(identity, "links")) return json({ ok: false, error: "token lacks 'links' permission" }, 403);
-    const scope = resolveRequestedPrefixes(identity, url.searchParams.get("prefix"));
-    if (!scope.ok) return json({ ok: false, error: scope.error }, scope.status);
-    const rows = await latestRows(db, { prefixes: scope.prefixes, since: sinceMs(url, 30), limit: 10, onlyAction: true });
-    const scopedRows = rows.filter((r) => canReadPrefix(identity, r.recipient));
-    const items = await Promise.all(
-      scopedRows.map(async (r) => {
-        const m = await mapAgentMail(r, { includeBody: false, sanitize: cfg.agent.sanitizeForLLM });
-        return { id: m.id, to: m.to, from: m.from, subject: m.subject, received_at: m.received_at, primary_link: m.primary_link, action_links: m.action_links };
-      })
-    );
-    return json({ ok: true, count: items.length, items });
+    const out = await queryAgentLinks(db, identity, cfg, {
+      prefix: url.searchParams.get("prefix"),
+      since: sinceMs(url, 30),
+    });
+    return json(out.body, out.status);
   }
 
   if (path === "/agent/send" && request.method === "POST") {
-    if (!hasPerm(identity, "send")) return json({ ok: false, error: "token lacks 'send' permission" }, 403);
     const body = await request.json().catch(() => ({}));
-    const fromAddress = String(body.from || "").trim().toLowerCase();
-    if (!fromAddress.includes("@") || !fromAddress.endsWith(`@${cfg.domain}`)) {
-      return json({ ok: false, error: `from must be an @${cfg.domain} address` }, 400);
-    }
-    if (!canReadPrefix(identity, fromAddress)) {
-      return json({ ok: false, error: "from address outside this token's prefix scope" }, 403);
-    }
-    const toList = (Array.isArray(body.to) ? body.to : [String(body.to || "")])
-      .map((x) => String(x || "").trim())
-      .filter(Boolean);
-    const subject = String(body.subject || "").trim();
-    const text = String(body.text || "");
-    const html = String(body.html || "");
-    if (!toList.length || !subject || (!text && !html)) {
-      return json({ ok: false, error: "require to, subject, and text/html" }, 400);
-    }
-    if (deps.sendMail) {
-      const r = await deps.sendMail({
-        from: body.from_name ? `${body.from_name} <${fromAddress}>` : fromAddress,
-        to: toList,
-        cc: Array.isArray(body.cc) ? body.cc : [],
-        bcc: Array.isArray(body.bcc) ? body.bcc : [],
-        subject,
-        text,
-        html,
-        replyTo: fromAddress,
-        headers: body.in_reply_to ? { "In-Reply-To": String(body.in_reply_to) } : {},
-      });
-      return json({ ok: r.ok, provider: r.provider, id: r.id || "", error: r.error || "" }, r.ok ? 200 : r.status || 502);
-    }
-    return json({ ok: false, error: "send bridge unavailable" }, 500);
+    const out = await executeAgentSend(db, identity, cfg, body, {
+      idempotencyKey: request.headers.get("Idempotency-Key") || "",
+      sendMail: deps.sendMail,
+    });
+    return json(out.body, out.status, out.headers || {});
   }
 
   return json({ ok: false, error: "unknown agent endpoint" }, 404);

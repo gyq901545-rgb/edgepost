@@ -10,6 +10,7 @@ import { renderIndexHtml } from "./generated/web.js";
 import { loadConfig } from "./config.js";
 import { sendEmail, providerStatus } from "./providers/index.js";
 import { handleAgentRoute } from "./agent/routes.js";
+import { handleHostedMcpRequest } from "./agent/mcp.js";
 import { ensureSchema } from "./db/schema.js";
 import { runScheduledMaintenance } from "./db/maintenance.js";
 import { handleInboundEmail } from "./mail/inbound.js";
@@ -75,9 +76,11 @@ export default {
           title: cfg.brandTitle,
           short: cfg.brandShort,
           domain: cfg.domain,
+          domains: cfg.domains,
           defaultFromName: cfg.defaultFromName,
           provider: cfg.provider,
           maxAttachmentMb: Math.round(cfg.limits.maxBytesPerAtt / 1024 / 1024),
+          aiEnabled: Boolean(env.AI),
         }),
         { headers: { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" } }
       );
@@ -102,8 +105,9 @@ export default {
       return Response.json({
         ok: !cfg.invalid,
         service: "edgepost",
-        version: "1.1.0",
+        version: "1.2.0",
         domain: cfg.domain || null,
+        domains: cfg.domains,
         error: cfg.invalid ? cfg.error : undefined,
         provider: cfg.provider,
         providers: providerStatus(env),
@@ -111,6 +115,9 @@ export default {
         max_attachment_mb: Math.round(cfg.limits.maxBytesPerAtt / 1024 / 1024),
         multi_user: cfg.multiUser,
         agent_api: cfg.agent.enabled,
+        mcp_endpoint: cfg.agent.enabled ? "/mcp" : null,
+        openapi_endpoint: cfg.agent.enabled ? "/agent/openapi.json" : null,
+        ai_enabled: Boolean(env.AI),
         retention: cfg.retention,
         features: cfg.features,
       });
@@ -157,6 +164,44 @@ export default {
       );
     }
 
+    const sendAgentMailBridge = async (msg) => {
+      const out = await sendEmail(env, cfg, msg);
+      if (out.ok) {
+        try {
+          const threadKey = computeThreadKey(msg.subject, "", msg.headers?.["In-Reply-To"] || "", msg.headers?.References || "");
+          await env.MAIL_DB.prepare(
+            `INSERT INTO sent_emails (sender, recipients, cc, bcc, subject, text_body, html_body, scheduled_at, in_reply_to, references_hdr, thread_key, attachments_json, receipt_id, sent_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, '', ?, ?, ?, '[]', ?, ?)`
+          )
+            .bind(
+              msg.from,
+              (msg.to || []).join(", "),
+              (msg.cc || []).join(", "),
+              (msg.bcc || []).join(", "),
+              msg.subject,
+              String(msg.text || "").slice(0, 16000),
+              String(msg.html || "").slice(0, 60000),
+              String(msg.headers?.["In-Reply-To"] || "").slice(0, 300),
+              String(msg.headers?.References || "").slice(0, 1000),
+              threadKey.slice(0, 300),
+              out.id || "",
+              Date.now()
+            )
+            .run();
+        } catch {}
+      }
+      return out;
+    };
+
+    // === Hosted Remote MCP (Streamable HTTP JSON-RPC 2.0, scoped ep_ tokens) ===
+    if (path === "/mcp") {
+      return handleHostedMcpRequest(request, cfg, {
+        db: env.MAIL_DB,
+        ensureSchema,
+        sendMail: sendAgentMailBridge,
+      });
+    }
+
     // === Agent API (scoped tokens, no cookie required) ===
     if (path.startsWith("/agent/")) {
       const agentRes = await handleAgentRoute(request, env, cfg, url, {
@@ -168,34 +213,7 @@ export default {
           if (!isAdmin(u)) return { ok: false, status: 403, error: "admin role required" };
           return { ok: true, user: u };
         },
-        sendMail: async (msg) => {
-          const out = await sendEmail(env, cfg, msg);
-          if (out.ok) {
-            try {
-              const threadKey = computeThreadKey(msg.subject, "", msg.headers?.["In-Reply-To"] || "", msg.headers?.References || "");
-              await env.MAIL_DB.prepare(
-                `INSERT INTO sent_emails (sender, recipients, cc, bcc, subject, text_body, html_body, scheduled_at, in_reply_to, references_hdr, thread_key, attachments_json, receipt_id, sent_at)
-                 VALUES (?, ?, ?, ?, ?, ?, ?, '', ?, ?, ?, '[]', ?, ?)`
-              )
-                .bind(
-                  msg.from,
-                  (msg.to || []).join(", "),
-                  (msg.cc || []).join(", "),
-                  (msg.bcc || []).join(", "),
-                  msg.subject,
-                  String(msg.text || "").slice(0, 16000),
-                  String(msg.html || "").slice(0, 60000),
-                  String(msg.headers?.["In-Reply-To"] || "").slice(0, 300),
-                  String(msg.headers?.References || "").slice(0, 1000),
-                  threadKey.slice(0, 300),
-                  out.id || "",
-                  Date.now()
-                )
-                .run();
-            } catch {}
-          }
-          return out;
-        },
+        sendMail: sendAgentMailBridge,
       });
       if (agentRes) return agentRes;
     }

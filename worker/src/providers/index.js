@@ -4,12 +4,13 @@
  * is missing credentials or returns a transport-level failure.
  */
 import * as resend from "./resend.js";
+import * as cloudflare from "./cloudflare.js";
 import * as brevo from "./brevo.js";
 import * as mailgun from "./mailgun.js";
 import * as smtp2go from "./smtp2go.js";
 import * as ses from "./ses.js";
 
-export const PROVIDERS = { resend, brevo, mailgun, smtp2go, ses };
+export const PROVIDERS = { resend, cloudflare, brevo, mailgun, smtp2go, ses };
 
 export function listProviders() {
   return Object.entries(PROVIDERS).map(([key, mod]) => ({ key, requiredEnv: mod.requiredEnv }));

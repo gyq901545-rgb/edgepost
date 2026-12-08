@@ -108,7 +108,13 @@ export async function handleComposeRoutes(ctx) {
       if (!/^[A-Za-z0-9._+-]+$/.test(prefix)) {
         return Response.json({ ok: false, error: "发件前缀仅允许字母、数字及 . _ + -" }, { status: 400 });
       }
-      const addr = `${prefix}@${cfg.domain}`;
+      const reqDomain = boundedString(body.from_domain, 120).toLowerCase();
+      const allowedDomains = Array.isArray(cfg.domains) && cfg.domains.length ? cfg.domains : [cfg.domain];
+      const chosenDomain = reqDomain ? (allowedDomains.includes(reqDomain) ? reqDomain : "") : cfg.domain;
+      if (!chosenDomain) {
+        return Response.json({ ok: false, error: `发件域名不在允许列表中（支持：${allowedDomains.join(", ")}）` }, { status: 400 });
+      }
+      const addr = `${prefix}@${chosenDomain}`;
       const fname = boundedString(body.from_name, 120);
       from = fname ? `${fname} <${addr}>` : addr;
       if (!replyTo) replyTo = addr;
