@@ -10,6 +10,7 @@ No server, no port 25, no IMAP. One Worker, one D1 database, MIT licensed.
 [![Deploy to Cloudflare](https://img.shields.io/badge/deploy-Cloudflare%20Workers-f38020?style=flat-square)](https://workers.cloudflare.com/)
 [![License](https://img.shields.io/badge/license-MIT-blue?style=flat-square)](./LICENSE)
 [![Tests](https://img.shields.io/badge/tests-82%20passing-brightgreen?style=flat-square)](#-development)
+[![Glama MCP Server](https://glama.ai/mcp/servers/@gyq901545-rgb/edgepost/badges/score.svg)](https://glama.ai/mcp/servers/@gyq901545-rgb/edgepost)
 
 </div>
 
@@ -234,6 +235,19 @@ npm test              # build + node --test (83 tests)
 npm run provision     # standalone Cloudflare DNS + Email Routing + Resend provisioner (--dry-run supported)
 npm run deploy        # build + wrangler deploy
 ```
+
+---
+
+## 🌐 Glama MCP Server Listing
+
+EdgePost is listed on the [Glama MCP Server Directory](https://glama.ai/mcp/servers/@gyq901545-rgb/edgepost), where you can:
+
+- Browse the server's MCP tools and check its quality score
+- Test the server online using [MCP Inspector](https://glama.ai/mcp/inspector)
+
+<a href="https://glama.ai/mcp/servers/@gyq901545-rgb/edgepost">
+  <img width="380" height="200" src="https://glama.ai/mcp/servers/@gyq901545-rgb/edgepost/badges/card.svg" alt="EdgePost MCP server" />
+</a>
 
 ---
 
